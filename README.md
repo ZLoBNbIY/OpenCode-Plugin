@@ -26,7 +26,20 @@
 
 ## Установка на другом ПК
 
-### 1. Скачайте плагин в папку плагинов OpenCode
+### Способ 1. Через готовый установщик для Windows (`.exe`)
+
+1. Скачайте **`OpenCode-9Router-Setup.exe`** со страницы [Releases](https://github.com/ZLoBNbIY/OpenCode-Plugin/releases/latest/download/OpenCode-9Router-Setup.exe).
+2. Запустите файл — установщик в интерактивном режиме спросит:
+   - **Название провайдера** (по умолчанию `VPS`)
+   - **Endpoint (`baseURL`)** вашего 9Router (например, `https://example.com/v1`)
+   - **API-ключ** (можно сразу сохранить или пропустить для ввода через `/connect`)
+3. Установщик проверит подключение к `/models`, сам установит `9router-sync.js` с выбранным именем провайдера и аккуратно обновит `%USERPROFILE%\.config\opencode\opencode.json`.
+
+---
+
+### Способ 2. Вручную
+
+#### 1. Скачайте плагин в папку плагинов OpenCode
 
 **Windows (PowerShell):**
 ```powershell

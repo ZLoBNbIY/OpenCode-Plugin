@@ -1,0 +1,60 @@
+name: Build & Release Windows Installer
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-exe:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Embed latest 9router-sync.js into installer
+        run: cp 9router-sync.js installer/9router-sync.js
+
+      - name: Build Windows installer (.exe)
+        working-directory: installer
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p ../dist
+          go build -trimpath -ldflags="-s -w" -o ../dist/OpenCode-9Router-Setup.exe .
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenCode-9Router-Setup
+          path: dist/OpenCode-9Router-Setup.exe
+
+      - name: Publish GitHub Release (tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/OpenCode-9Router-Setup.exe
+          generate_release_notes: true
+
+      - name: Publish GitHub Release (latest)
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest Build
+          files: dist/OpenCode-9Router-Setup.exe
+          make_latest: true
