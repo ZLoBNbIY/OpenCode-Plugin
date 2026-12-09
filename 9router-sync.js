@@ -1,0 +1,694 @@
+// Auto-sync and validate models for 9Router OpenAI-compatible provider ("VPS")
+// Discovers models from GET <baseURL>/models, probes chat/completions,
+// filters out broken models, and caches results in plugin storage.
+
+const PROVIDER_ID = "VPS";
+const STORAGE_MODELS_KEY = `models:${PROVIDER_ID}`;
+const STORAGE_VALIDATION_KEY = `validation:v2:${PROVIDER_ID}`;
+const REFRESH_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+const VALIDATION_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const FETCH_TIMEOUT_MS = 10_000;
+const PROBE_TIMEOUT_MS = 20_000;
+const PROBE_CONCURRENCY = 4;
+
+function extractRawModels(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.data)) return payload.data;
+  if (Array.isArray(payload?.models)) return payload.models;
+  return [];
+}
+
+function toPositiveInt(value, fallback) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : fallback;
+}
+
+const PROVIDER_PREFIX_NAMES = {
+  ag: "Antigravity",
+  ds: "DeepSeek",
+  oc: "OpenCode",
+  gh: "GitHub Copilot",
+  gc: "Gemini CLI",
+  cc: "Claude Code",
+  cx: "Codex",
+  qw: "Qwen",
+  if: "iFlow",
+  km: "Kimi",
+  glm: "GLM",
+  mm: "MiniMax",
+  kr: "Kiro",
+  cu: "Cursor",
+  or: "OpenRouter",
+  nv: "NVIDIA",
+  nim: "NVIDIA",
+  gq: "Groq",
+  cf: "Cloudflare",
+  az: "Azure",
+  br: "Bedrock",
+  vx: "Vertex",
+};
+
+const WORD_OVERRIDES = {
+  deepseek: "DeepSeek",
+  opencode: "OpenCode",
+  openai: "OpenAI",
+  gpt: "GPT",
+  oss: "OSS",
+  vl: "VL",
+  exp: "Exp",
+  pro: "Pro",
+  flash: "Flash",
+  mini: "Mini",
+  nano: "Nano",
+  max: "Max",
+  ultra: "Ultra",
+  thinking: "Thinking",
+  free: "Free",
+  ai: "AI",
+  hy4: "HY4",
+};
+
+function formatModelSlug(slug) {
+  return slug
+    .split("-")
+    .filter(Boolean)
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (WORD_OVERRIDES[lower]) return WORD_OVERRIDES[lower];
+      if (/^v\d/.test(lower)) return "V" + lower.slice(1);
+      if (/^\d+[a-z]*$/.test(lower)) return lower.toUpperCase();
+      return lower.charAt(0).toUpperCase() + lower.slice(1);
+    })
+    .join(" ");
+}
+
+function formatDisplayName(id, rawName) {
+  if (typeof rawName === "string" && rawName.trim() && rawName.trim() !== id && !rawName.includes("/")) {
+    return rawName.trim();
+  }
+  const slash = id.indexOf("/");
+  if (slash <= 0) return formatModelSlug(id);
+  const prefix = id.slice(0, slash).toLowerCase();
+  const slug = id.slice(slash + 1);
+  const providerLabel = PROVIDER_PREFIX_NAMES[prefix] || prefix.toUpperCase();
+  return `${formatModelSlug(slug)} (${providerLabel})`;
+}
+
+function isNonChatUtilityModel(id) {
+  const lower = id.toLowerCase();
+  return (
+    lower.includes("nvclip") ||
+    lower.includes("parakeet") ||
+    lower.includes("asr") ||
+    lower.includes("whisper") ||
+    lower.includes("tts") ||
+    lower.includes("embed") ||
+    lower.includes("rerank") ||
+    lower.includes("guard") ||
+    lower.includes("translate")
+  );
+}
+
+function buildModelInfo(item) {
+  const id = typeof item?.id === "string" ? item.id.trim() : "";
+  if (!id || isNonChatUtilityModel(id)) return null;
+
+  const kind = item?.kind || item?.type;
+  if (kind && kind !== "llm" && kind !== "chat" && kind !== "imageToText" && kind !== "model") {
+    return null;
+  }
+
+  const caps = item?.capabilities && typeof item.capabilities === "object" ? item.capabilities : {};
+  const tools = typeof caps.tools === "boolean" ? caps.tools : true;
+  const input = Array.isArray(caps.input)
+    ? caps.input.filter((v) => typeof v === "string")
+    : caps.vision === false
+      ? ["text"]
+      : ["text", "image"];
+  const output = Array.isArray(caps.output)
+    ? caps.output.filter((v) => typeof v === "string")
+    : ["text"];
+
+  const context = toPositiveInt(item?.context_length ?? caps.contextWindow, 200_000);
+  const maxOutput = toPositiveInt(item?.max_completion_tokens ?? caps.maxOutput, 32_000);
+  const released =
+    typeof item?.created === "number" && Number.isFinite(item.created)
+      ? item.created > 1e12
+        ? Math.floor(item.created)
+        : Math.floor(item.created * 1000)
+      : 0;
+
+  const model = {
+    id,
+    modelID: id,
+    providerID: PROVIDER_ID,
+    type: "chat",
+    name: formatDisplayName(id, item?.name),
+    capabilities: {
+      tools,
+      input: input.length > 0 ? input : ["text"],
+      output: output.length > 0 ? output : ["text"],
+    },
+    variants: [],
+    time: { released },
+    cost: [],
+    status: "active",
+    enabled: true,
+    limit: {
+      context,
+      output: maxOutput,
+    },
+  };
+
+  return model;
+}
+
+async function resolveProviderConfig(ctx) {
+  try {
+    if (typeof ctx.config?.get === "function") {
+      const res = await ctx.config.get();
+      const cfg = res?.data ?? res;
+      const providerCfg = cfg?.providers?.[PROVIDER_ID];
+      if (providerCfg && typeof providerCfg === "object") {
+        return providerCfg;
+      }
+    }
+  } catch {
+    // fall back to reading opencode.json directly
+  }
+
+  try {
+    const fs = await import("node:fs/promises");
+    const path = await import("node:path");
+    const os = await import("node:os");
+    const configPath = path.join(os.homedir(), ".config", "opencode", "opencode.json");
+    const raw = await fs.readFile(configPath, "utf8");
+    const sanitized = raw.replace(/,\s*([}\]])/g, "$1");
+    const cfg = JSON.parse(sanitized);
+    const providerCfg = cfg?.providers?.[PROVIDER_ID];
+    if (providerCfg && typeof providerCfg === "object") {
+      return providerCfg;
+    }
+  } catch (err) {
+    console.warn("[9router-sync] failed to read opencode.json:", err);
+  }
+  return null;
+}
+
+async function resolveApiKey(ctx, providerCfg) {
+  const integrationID = providerCfg?.integrationID || PROVIDER_ID;
+  try {
+    const connection = await ctx.integration.connection.active(integrationID);
+    if (connection) {
+      const credential = await ctx.integration.connection.resolve(connection);
+      if (credential?.type === "key" && credential.key) return credential.key;
+      if (credential?.type === "oauth" && credential.access) return credential.access;
+    }
+  } catch (err) {
+    console.warn(`[9router-sync] failed to resolve integration credential for ${integrationID}:`, err);
+  }
+
+  if (typeof providerCfg?.settings?.apiKey === "string" && providerCfg.settings.apiKey.trim()) {
+    return providerCfg.settings.apiKey.trim();
+  }
+
+  const authHeader =
+    providerCfg?.headers?.Authorization || providerCfg?.headers?.authorization;
+  if (typeof authHeader === "string" && authHeader.trim()) {
+    return authHeader.replace(/^Bearer\s+/i, "").trim();
+  }
+
+  return undefined;
+}
+
+async function fetchModelsFrom9Router(baseURL, apiKey, signal) {
+  const url = `${baseURL.replace(/\/+$/, "")}/models`;
+  const headers = { Accept: "application/json" };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  const timeoutController = new AbortController();
+  const timeout = setTimeout(() => timeoutController.abort(), FETCH_TIMEOUT_MS);
+  const onAbort = () => timeoutController.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      headers,
+      signal: timeoutController.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} ${response.statusText}`);
+    }
+    const payload = await response.json();
+    const raw = extractRawModels(payload);
+    const seen = new Set();
+    const models = [];
+    for (const item of raw) {
+      const model = buildModelInfo(item);
+      if (!model || seen.has(model.id)) continue;
+      seen.add(model.id);
+      models.push(model);
+    }
+    return models;
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+async function probeModel(baseURL, apiKey, modelID, signal) {
+  const url = `${baseURL.replace(/\/+$/, "")}/chat/completions`;
+  const headers = {
+    "Content-Type": "application/json",
+    Accept: "text/event-stream, application/json",
+  };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  const timeoutController = new AbortController();
+  const timeout = setTimeout(() => timeoutController.abort(), PROBE_TIMEOUT_MS);
+  const onAbort = () => timeoutController.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  const checkedAt = Date.now();
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: modelID,
+        messages: [{ role: "user", content: "Reply with: ok" }],
+        stream: true,
+      }),
+      signal: timeoutController.signal,
+    });
+
+    if (!response.ok) {
+      let detail = `HTTP ${response.status}`;
+      try {
+        const text = await response.text();
+        const parsed = JSON.parse(text);
+        const msg = parsed?.error?.message || parsed?.error || parsed?.message;
+        if (typeof msg === "string" && msg.trim()) {
+          detail = `HTTP ${response.status}: ${msg.trim().slice(0, 160)}`;
+        }
+      } catch {
+        // ignore body parse failure
+      }
+      const isPermanentHttp = [400, 401, 403, 404, 410, 422].includes(response.status);
+      const isPermanentDetail =
+        /NOT_FOUND|page not found|404|410|Gone|end of life|pricingUrl|403|401|Unauthorized|ModelProtocolUnsupported|RegionError/i.test(
+          detail,
+        );
+      const transient = !isPermanentHttp && !isPermanentDetail;
+      return { ok: transient, transient, status: response.status, error: detail, checkedAt };
+    }
+
+    const contentType = response.headers.get("content-type") || "";
+    if (contentType.includes("text/event-stream") && response.body) {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith("data:")) continue;
+            const data = trimmed.slice(5).trim();
+            if (data === "[DONE]") {
+              return { ok: true, status: response.status, checkedAt };
+            }
+            try {
+              const evt = JSON.parse(data);
+              if (evt?.error) {
+                const msg = evt.error?.message || JSON.stringify(evt.error);
+                return { ok: false, status: response.status, error: String(msg).slice(0, 160), checkedAt };
+              }
+              if (Array.isArray(evt?.choices)) {
+                return { ok: true, status: response.status, checkedAt };
+              }
+            } catch {
+              // wait for more data
+            }
+          }
+          if (buffer.length > 8192) break;
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+      return { ok: true, status: response.status, checkedAt };
+    }
+
+    const data = await response.json().catch(() => null);
+    if (data?.error) {
+      const msg = data.error?.message || JSON.stringify(data.error);
+      return { ok: false, status: response.status, error: String(msg).slice(0, 160), checkedAt };
+    }
+    return { ok: true, status: response.status, checkedAt };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const isAbort = err?.name === "AbortError" || message.toLowerCase().includes("abort");
+    return {
+      ok: isAbort,
+      transient: isAbort,
+      error: isAbort ? "timeout" : message.slice(0, 160),
+      checkedAt,
+    };
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+async function runPool(items, concurrency, worker, signal) {
+  let index = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (index < items.length && !signal?.aborted) {
+      const current = items[index++];
+      await worker(current);
+    }
+  });
+  await Promise.all(workers);
+}
+
+const EFFORT_SUFFIXES = ["none", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_ORDER = new Map(EFFORT_SUFFIXES.map((s, i) => [s, i]));
+const EFFORT_RE = /^(.*)-(none|low|medium|high|xhigh|max)$/;
+
+function groupEffortVariants(models) {
+  const byId = new Map(models.map((m) => [m.id, m]));
+  const groups = new Map();
+
+  for (const model of models) {
+    const match = EFFORT_RE.exec(model.id);
+    if (!match) continue;
+    const baseId = match[1];
+    const effort = match[2];
+    let entry = groups.get(baseId);
+    if (!entry) {
+      entry = { base: byId.get(baseId) || null, efforts: new Map() };
+      groups.set(baseId, entry);
+    }
+    entry.efforts.set(effort, model);
+  }
+
+  const consumedIds = new Set();
+  const grouped = [];
+
+  for (const [baseId, entry] of groups.entries()) {
+    const totalInFamily = (entry.base ? 1 : 0) + entry.efforts.size;
+    if (totalInFamily < 2) continue;
+
+    const primary =
+      entry.base ||
+      entry.efforts.get("medium") ||
+      Array.from(entry.efforts.values())[0];
+
+    if (entry.base) consumedIds.add(entry.base.id);
+    for (const m of entry.efforts.values()) {
+      consumedIds.add(m.id);
+    }
+
+    const variants = Array.from(entry.efforts.entries())
+      .sort(([a], [b]) => (EFFORT_ORDER.get(a) ?? 99) - (EFFORT_ORDER.get(b) ?? 99))
+      .map(([effort, m]) => ({
+        id: effort,
+        body: { model: m.modelID },
+      }));
+
+    grouped.push({
+      ...primary,
+      id: baseId,
+      name: formatDisplayName(baseId),
+      variants,
+    });
+  }
+
+  const result = [];
+  const emittedBases = new Set();
+  for (const model of models) {
+    if (!consumedIds.has(model.id)) {
+      result.push(model);
+      continue;
+    }
+    const match = EFFORT_RE.exec(model.id);
+    const baseId = match ? match[1] : model.id;
+    if (!emittedBases.has(baseId)) {
+      emittedBases.add(baseId);
+      const groupedModel = grouped.find((g) => g.id === baseId);
+      if (groupedModel) result.push(groupedModel);
+    }
+  }
+  return result;
+}
+
+export default {
+  id: "local.9router-sync",
+  async setup(ctx) {
+    const registrations = [];
+    const controller = new AbortController();
+
+    let latestProviderCfg = null;
+    let discoveredModels = [];
+    let validationMap = {};
+    let lastFingerprint = "";
+    let syncing = false;
+    let validating = false;
+
+    function getActiveModels() {
+      const valid = discoveredModels.filter((m) => validationMap[m.id]?.ok !== false);
+      return groupEffortVariants(valid);
+    }
+
+    function computeFingerprint(models) {
+      return JSON.stringify(
+        models.map((m) => [
+          m.id,
+          m.name,
+          m.limit?.context,
+          m.limit?.output,
+          (m.variants || []).map((v) => v.id),
+        ]),
+      );
+    }
+
+    try {
+      const [cachedModels, cachedValidation] = await Promise.all([
+        ctx.storage.get(STORAGE_MODELS_KEY),
+        ctx.storage.get(STORAGE_VALIDATION_KEY),
+      ]);
+      if (cachedValidation && typeof cachedValidation === "object") {
+        validationMap = cachedValidation;
+      }
+      if (Array.isArray(cachedModels) && cachedModels.length > 0) {
+        discoveredModels = cachedModels.map((m) => ({
+          ...m,
+          name: formatDisplayName(m.id),
+        }));
+        lastFingerprint = computeFingerprint(getActiveModels());
+      }
+    } catch (err) {
+      console.warn("[9router-sync] failed to read cached state:", err);
+    }
+
+    latestProviderCfg = await resolveProviderConfig(ctx);
+
+    registrations.push(
+      await ctx.provider.transform((editor) => {
+        const activeModels = getActiveModels();
+        if (activeModels.length === 0) return;
+
+        const existing = editor.get(PROVIDER_ID);
+        if (existing) {
+          const merged = new Map();
+          for (const model of activeModels) {
+            merged.set(model.id, model);
+          }
+          for (const [id, manualModel] of existing.models.entries()) {
+            merged.set(id, manualModel);
+          }
+          editor.models.set(PROVIDER_ID, Array.from(merged.values()));
+          return;
+        }
+
+        const baseURL = latestProviderCfg?.settings?.baseURL;
+        if (!baseURL) return;
+
+        editor.add({
+          info: {
+            id: PROVIDER_ID,
+            name: latestProviderCfg?.name || PROVIDER_ID,
+            source: "config",
+            env: [],
+            package: latestProviderCfg?.package || "@opencode/ai/providers/openai-compatible",
+            settings: { ...(latestProviderCfg?.settings || {}), baseURL },
+            headers: latestProviderCfg?.headers || {},
+            integrationID: latestProviderCfg?.integrationID || PROVIDER_ID,
+          },
+          models: activeModels,
+        });
+      }),
+    );
+
+    async function validateModels({ force = false } = {}) {
+      if (validating || controller.signal.aborted) return { ok: false, skipped: true };
+      validating = true;
+      try {
+        const providerCfg = await resolveProviderConfig(ctx);
+        if (providerCfg) latestProviderCfg = providerCfg;
+        const baseURL = latestProviderCfg?.settings?.baseURL;
+        if (typeof baseURL !== "string" || !baseURL.trim()) {
+          return { ok: false, error: `Provider ${PROVIDER_ID} has no baseURL` };
+        }
+        const apiKey = await resolveApiKey(ctx, latestProviderCfg);
+        const now = Date.now();
+
+        const toCheck = discoveredModels.filter((m) => {
+          if (force) return true;
+          const entry = validationMap[m.id];
+          if (!entry) return true;
+          if (entry.transient) return true;
+          return now - (entry.checkedAt || 0) > VALIDATION_TTL_MS;
+        });
+
+        if (toCheck.length > 0) {
+          await runPool(
+            toCheck,
+            PROBE_CONCURRENCY,
+            async (model) => {
+              const res = await probeModel(baseURL, apiKey, model.id, controller.signal);
+              validationMap[model.id] = res;
+            },
+            controller.signal,
+          );
+          await ctx.storage.set(STORAGE_VALIDATION_KEY, validationMap).catch(() => {});
+        }
+
+        const activeModels = getActiveModels();
+        const removed = discoveredModels.filter((m) => validationMap[m.id]?.ok === false);
+        const fingerprint = computeFingerprint(activeModels);
+
+        if (fingerprint !== lastFingerprint || force) {
+          lastFingerprint = fingerprint;
+          await ctx.provider.reload();
+        }
+
+        return {
+          ok: true,
+          total: discoveredModels.length,
+          working: activeModels.length,
+          removed: removed.length,
+          checked: toCheck.length,
+        };
+      } finally {
+        validating = false;
+      }
+    }
+
+    async function sync(reason, { validate = false, forceValidate = false } = {}) {
+      if (syncing || controller.signal.aborted) return { ok: false, skipped: true };
+      syncing = true;
+      try {
+        const providerCfg = await resolveProviderConfig(ctx);
+        if (providerCfg) latestProviderCfg = providerCfg;
+
+        const baseURL = latestProviderCfg?.settings?.baseURL;
+        if (typeof baseURL !== "string" || !baseURL.trim()) {
+          return { ok: false, error: `Provider ${PROVIDER_ID} has no baseURL` };
+        }
+
+        const apiKey = await resolveApiKey(ctx, latestProviderCfg);
+        const models = await fetchModelsFrom9Router(baseURL, apiKey, controller.signal);
+
+        if (models.length === 0) {
+          return { ok: false, error: "9Router returned 0 models" };
+        }
+
+        discoveredModels = models;
+        await ctx.storage.set(STORAGE_MODELS_KEY, models).catch(() => {});
+
+        const activeModels = getActiveModels();
+        const fingerprint = computeFingerprint(activeModels);
+
+        if (fingerprint !== lastFingerprint) {
+          lastFingerprint = fingerprint;
+          await ctx.provider.reload();
+        } else if (reason === "manual") {
+          await ctx.provider.reload();
+        }
+
+        if (validate || forceValidate) {
+          void validateModels({ force: forceValidate });
+        }
+
+        return { ok: true, count: activeModels.length, totalRaw: models.length };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(`[9router-sync] sync failed (${reason}): ${message}`);
+        return { ok: false, error: message };
+      } finally {
+        syncing = false;
+      }
+    }
+
+    registrations.push(
+      await ctx.command.transform((editor) => {
+        editor.add({
+          name: "9router-sync",
+          description: `Sync models from 9Router for provider ${PROVIDER_ID}`,
+          execute: async ({ sessionID }) => {
+            const result = await sync("manual", { validate: true });
+            const text = result.ok
+              ? `9Router sync complete: ${result.count} active models loaded for ${PROVIDER_ID} (background validation running for new models).`
+              : `9Router sync failed: ${result.error || "unknown error"}.`;
+            await ctx.session.synthetic({ sessionID, text });
+          },
+        });
+        editor.add({
+          name: "9router-validate",
+          description: `Validate all 9Router models for provider ${PROVIDER_ID} and hide broken ones`,
+          execute: async ({ sessionID }) => {
+            await sync("validate");
+            const res = await validateModels({ force: true });
+            const text = res.ok
+              ? `9Router validation complete: ${res.working}/${res.total} working, ${res.removed} broken models hidden.`
+              : `9Router validation failed: ${res.error || "unknown error"}.`;
+            await ctx.session.synthetic({ sessionID, text });
+          },
+        });
+      }),
+    );
+
+    void sync("startup", { validate: true });
+
+    const timer = setInterval(() => {
+      void sync("interval", { validate: true });
+    }, REFRESH_INTERVAL_MS);
+
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({
+          types: ["credential.updated", "credential.switched", "config.updated"],
+          signal: controller.signal,
+        })) {
+          void sync(event.type, { validate: true });
+        }
+      } catch {
+        // Subscription aborted on unload
+      }
+    })();
+
+    return async () => {
+      controller.abort();
+      clearInterval(timer);
+      for (const registration of registrations) {
+        await registration.dispose();
+      }
+    };
+  },
+};
