@@ -4,20 +4,42 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-exe:
+  build-and-release:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version tag (v1.0, v1.1, ...)
+        id: version
+        run: |
+          git fetch --tags --force
+          latest_tag=$(git tag -l 'v[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+
+          if [ -z "$latest_tag" ]; then
+            next_tag="v1.0"
+          else
+            ver="${latest_tag#v}"
+            major="${ver%%.*}"
+            minor="${ver#*.}"
+            total=$(( major * 10 + minor + 1 ))
+            next_major=$(( total / 10 ))
+            next_minor=$(( total % 10 ))
+            next_tag="v${next_major}.${next_minor}"
+          fi
+
+          echo "Current latest tag: ${latest_tag:-none}"
+          echo "Next tag: $next_tag"
+          echo "tag=$next_tag" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -40,21 +62,14 @@ jobs:
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OpenCode-9Router-Setup
+          name: OpenCode-9Router-Setup-${{ steps.version.outputs.tag }}
           path: dist/OpenCode-9Router-Setup.exe
 
-      - name: Publish GitHub Release (tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Release ${{ steps.version.outputs.tag }}
           files: dist/OpenCode-9Router-Setup.exe
           generate_release_notes: true
-
-      - name: Publish GitHub Release (latest)
-        if: github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: Latest Build
-          files: dist/OpenCode-9Router-Setup.exe
           make_latest: true
