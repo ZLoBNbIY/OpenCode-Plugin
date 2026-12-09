@@ -67,10 +67,20 @@ const WORD_OVERRIDES = {
   free: "Free",
   ai: "AI",
   hy4: "HY4",
+  glm: "GLM",
+  it: "IT",
+  fp8: "FP8",
+  fp16: "FP16",
+  bf16: "BF16",
+  int4: "INT4",
+  int8: "INT8",
+  awq: "AWQ",
+  gguf: "GGUF",
 };
 
 function formatModelSlug(slug) {
-  return slug
+  const leaf = slug.includes("/") ? slug.slice(slug.lastIndexOf("/") + 1) : slug;
+  return leaf
     .split("-")
     .filter(Boolean)
     .map((part) => {
@@ -78,6 +88,7 @@ function formatModelSlug(slug) {
       if (WORD_OVERRIDES[lower]) return WORD_OVERRIDES[lower];
       if (/^v\d/.test(lower)) return "V" + lower.slice(1);
       if (/^\d+[a-z]*$/.test(lower)) return lower.toUpperCase();
+      if (/^[a-z]\d+[a-z]+$/.test(lower)) return lower.toUpperCase();
       return lower.charAt(0).toUpperCase() + lower.slice(1);
     })
     .join(" ");
