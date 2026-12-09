@@ -1,47 +1,77 @@
+<div align="center">
+
 # OpenCode 9Router Auto-Sync Plugin
 
-Локальный серверный плагин для **OpenCode V2**, который автоматически подгружает, проверяет и группирует модели из **9Router** (`GET <baseURL>/models`) для OpenAI-совместимого провайдера, избавляя от необходимости вручную прописывать список моделей в `opencode.json`.
+**Автоматическая синхронизация, health-check и группировка моделей 9Router для OpenCode V2**
+
+[![Latest Release](https://img.shields.io/github/v/release/ZLoBNbIY/OpenCode-Plugin?label=Release&style=for-the-badge&color=blue)](https://github.com/ZLoBNbIY/OpenCode-Plugin/releases/latest)
+[![Build & Release](https://img.shields.io/github/actions/workflow/status/ZLoBNbIY/OpenCode-Plugin/release.yml?branch=main&label=Build&style=for-the-badge)](https://github.com/ZLoBNbIY/OpenCode-Plugin/actions/workflows/release.yml)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey?style=for-the-badge)](#установка)
+
+[Скачать установщик (.exe)](https://github.com/ZLoBNbIY/OpenCode-Plugin/releases/latest/download/OpenCode-9Router-Setup.exe) · [Возможности](#возможности) · [Установка](#установка) · [Slash-команды](#slash-команды) · [Сборка](#сборка-из-исходников)
+
+</div>
+
+---
+
+## О плагине
+
+Локальный серверный плагин для **OpenCode V2**, который автоматически загружает список моделей из **9Router** (`GET <baseURL>/models`), проверяет их работоспособность и группирует варианты рассуждений — больше не нужно вручную поддерживать десятки моделей в `opencode.json`.
+
+---
 
 ## Возможности
 
-- **Автоматическая синхронизация моделей** из 9Router при запуске OpenCode, каждые 5 минут в фоне и при изменении учётных данных/конфигурации.
-- **Проверка работоспособности (Health-check):** плагин отправляет короткий тестовый запрос к каждой модели и автоматически скрывает нерабочие/удалённые у апстрима модели (404, 410, неподдерживаемые протоколы и т.п.), не скрывая при этом модели из-за временных ошибок (`429`, `503`, таймауты).
-- **Группировка вариантов усилия (Thinking / Effort):** модели с суффиксами `-none`, `-low`, `-medium`, `-high`, `-xhigh`, `-max` объединяются в одну модель с переключаемыми вариантами (например, `Gemini 4 Hydrogen (Antigravity)` с вариантами `low`, `medium`, `high`, `xhigh`).
-- **Читаемые названия провайдеров:** префиксы 9Router преобразуются в понятные названия (`ag/` → `(Antigravity)`, `ds/` → `(DeepSeek)`, `oc/` → `(OpenCode)`, `gh/` → `(GitHub Copilot)`, `or/` → `(OpenRouter)` и др.).
-- **Фильтрация служебных моделей:** автоматически исключаются эмбеддинги, ASR, TTS, rerank, guard и переводчики.
-- **Интерактивный установщик для Windows (`.exe`):** спрашивает название провайдера, endpoint (`baseURL`) и API-ключ, проверяет доступность `/models` и сам настраивает плагин и `opencode.json`.
-- **Устойчивый парсинг конфига:** поддержка `opencode.json` и `opencode.jsonc` (включая файлы с UTF-8 BOM, комментариями и trailing commas).
-- **Кэширование:** список моделей и результаты проверки сохраняются во внутреннем хранилище OpenCode (`ctx.storage`), поэтому модели доступны сразу при старте.
-- **Slash-команды в чате:**
-  - `/9router-sync` — принудительно обновить список моделей из 9Router.
-  - `/9router-validate` — принудительно перепроверить все модели заново.
+| Функция | Описание |
+| :--- | :--- |
+| **Автосинхронизация** | Загружает модели при старте OpenCode, каждые **5 минут** в фоне и при изменении учётных данных или конфига. |
+| **Health-check моделей** | Отправляет короткий тестовый запрос и скрывает нерабочие/удалённые у апстрима модели (`404`, `410` и т.п.), не отключая модели при временных лимитах (`429`, `503`, таймауты). |
+| **Группировка Effort** | Объединяет суффиксы `-none`, `-low`, `-medium`, `-high`, `-xhigh`, `-max` в одну модель с переключаемым уровнем усилия. |
+| **Читаемые имена** | Преобразует префиксы 9Router: `ag/` → `(Antigravity)`, `ds/` → `(DeepSeek)`, `oc/` → `(OpenCode)`, `gh/` → `(GitHub Copilot)`, `or/` → `(OpenRouter)` и др. |
+| **Фильтрация мусора** | Автоматически исключает эмбеддинги, ASR, TTS, rerank, guard и переводчики. |
+| **Устойчивый парсинг** | Поддерживает `opencode.json` и `opencode.jsonc` (включая **UTF-8 BOM**, комментарии `//`, `/* */` и trailing commas). |
+| **Кэширование** | Сохраняет модели и результаты проверок в `ctx.storage` — модели доступны мгновенно при запуске. |
+| **Windows-установщик** | Готовый `.exe` со встроенным плагином, интерактивной настройкой и проверкой подключения. |
+
+---
+
+## Slash-команды
+
+| Команда | Действие |
+| :--- | :--- |
+| `/9router-sync` | Принудительно обновить список моделей из 9Router |
+| `/9router-validate` | Принудительно перепроверить работоспособность всех моделей |
 
 ---
 
 ## Требования
 
 - **OpenCode V2**
-- Настроенный **9Router** (с OpenAI-совместимым эндпоинтом `/v1`)
-- API-ключ от 9Router, добавленный в OpenCode (через `/connect` для провайдера или в конфиге)
+- Развёрнутый **9Router** с OpenAI-совместимым эндпоинтом (`/v1`)
+- API-ключ от 9Router *(указывается при установке или через `/connect`)*
 
 ---
 
-## Установка на другом ПК
+## Установка
 
-### Способ 1. Через готовый установщик для Windows (`.exe`)
+### Вариант 1. Готовый установщик для Windows (рекомендуется)
 
-1. Скачайте **`OpenCode-9Router-Setup.exe`** со страницы [Releases](https://github.com/ZLoBNbIY/OpenCode-Plugin/releases/latest/download/OpenCode-9Router-Setup.exe).
-2. Запустите файл — установщик в интерактивном режиме спросит:
-   - **Название провайдера** (по умолчанию `VPS`)
-   - **Endpoint (`baseURL`)** вашего 9Router (например, `https://example.com/v1`)
-   - **API-ключ** (можно сразу сохранить или пропустить для ввода через `/connect`)
-3. Установщик проверит подключение к `/models`, сам установит `9router-sync.js` с выбранным именем провайдера и аккуратно обновит `%USERPROFILE%\.config\opencode\opencode.json`.
+1. Скачайте **`OpenCode-9Router-Setup.exe`** из последнего релиза:  
+   👉 [**Скачать OpenCode-9Router-Setup.exe**](https://github.com/ZLoBNbIY/OpenCode-Plugin/releases/latest/download/OpenCode-9Router-Setup.exe)
+2. Запустите установщик и ответьте на 3 вопроса:
+   - **Название провайдера** *(по умолчанию `VPS`)*
+   - **Endpoint (`baseURL`)** *(например, `https://example.com/v1` — если `/v1` не указан, установщик предложит добавить его сам)*
+   - **API-ключ** *(можно сохранить сразу или пропустить и ввести позже через `/connect`)*
+3. Установщик проверит соединение с `<baseURL>/models`, установит `9router-sync.js` с выбранным именем провайдера и аккуратно обновит `%USERPROFILE%\.config\opencode\opencode.json`.
 
 ---
 
-### Способ 2. Вручную
+### Вариант 2. Ручная установка (Windows / macOS / Linux)
 
-#### 1. Скачайте плагин в папку плагинов OpenCode
+<details>
+<summary><b>Развернуть пошаговую инструкцию для ручной установки</b></summary>
+
+#### 1. Скачайте `9router-sync.js` в папку плагинов OpenCode
 
 **Windows (PowerShell):**
 ```powershell
@@ -55,17 +85,13 @@ mkdir -p ~/.config/opencode/plugins
 curl -fsSL "https://raw.githubusercontent.com/ZLoBNbIY/OpenCode-Plugin/main/9router-sync.js" -o ~/.config/opencode/plugins/9router-sync.js
 ```
 
-*(Либо клонируйте репозиторий и скопируйте `9router-sync.js` в `~/.config/opencode/plugins/`.)*
-
----
-
 #### 2. Настройте провайдер в `opencode.json`
 
-Откройте конфигурацию OpenCode:
-- **Windows:** `%USERPROFILE%\.config\opencode\opencode.json` (или `opencode.jsonc`)
-- **macOS / Linux:** `~/.config/opencode/opencode.json` (или `opencode.jsonc`)
+Путь к файлу конфигурации:
+- **Windows:** `%USERPROFILE%\.config\opencode\opencode.json` *(или `opencode.jsonc`)*
+- **macOS / Linux:** `~/.config/opencode/opencode.json` *(или `opencode.jsonc`)*
 
-Добавьте (или оставьте) только базовую конфигурацию провайдера (например, `VPS`) **без ручного блока `models`**:
+Добавьте базовую конфигурацию провайдера **без ручного блока `models`**:
 
 ```json
 {
@@ -84,28 +110,26 @@ curl -fsSL "https://raw.githubusercontent.com/ZLoBNbIY/OpenCode-Plugin/main/9rou
 }
 ```
 
-> **Примечание:**
-> - Поле `"apiKey"` в `settings` необязательно, если вы предпочитаете добавлять ключ через команду `/connect` в OpenCode.
-> - Если ваш провайдер называется иначе (не `VPS`), откройте `9router-sync.js` и измените значение константы `PROVIDER_ID` в 5-й строке на имя вашего провайдера.
+> **Совет:**
+> - Поле `"apiKey"` в `settings` необязательно, если вы добавляете ключ через `/connect`.
+> - Если провайдер называется иначе (не `VPS`), измените `PROVIDER_ID` в 5-й строке файла `9router-sync.js`.
+
+#### 3. Запустите OpenCode
+
+Перезапустите OpenCode. При первом запуске фоновая проверка моделей займёт **10–30 секунд**, после чего результаты кэшируются на **6 часов**.
+
+</details>
 
 ---
 
-#### 3. Подключите API-ключ и запустите OpenCode
+## Сборка из исходников
 
-1. Запустите OpenCode (или перезагрузите окно приложения, если оно уже открыто).
-2. Если API-ключ не указан в `settings.apiKey`, выполните `/connect`, выберите ваш провайдер и вставьте ключ от 9Router.
-3. Плагин автоматически загрузит модели, проверит их и добавит в список `/models`.
+Релизы собираются автоматически через **GitHub Actions** при каждом пуше в `main` с автоинкрементом тегов (`v1.0` → `v1.1` → `v1.2` → ...).
 
-При первом запуске фоновая проверка всех моделей может занять 10–30 секунд, после чего результаты кэшируются на 6 часов.
-
----
-
-## Сборка `.exe` установщика из исходников
-
-Установщик автоматически собирается в GitHub Actions при каждом пуше в `main` (и при создании тегов `v*`). Для локальной сборки потребуется **Go 1.23+**:
+Для локальной сборки `.exe` потребуется **Go 1.23+**:
 
 ```bash
 cp 9router-sync.js installer/9router-sync.js
 cd installer
-GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../dist/OpenCode-9Router-Setup.exe .
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../dist/OpenCode-9Router-Setup.exe .
 ```
