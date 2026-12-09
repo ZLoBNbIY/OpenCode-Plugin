@@ -9,6 +9,8 @@
 - **Группировка вариантов усилия (Thinking / Effort):** модели с суффиксами `-none`, `-low`, `-medium`, `-high`, `-xhigh`, `-max` объединяются в одну модель с переключаемыми вариантами (например, `Gemini 4 Hydrogen (Antigravity)` с вариантами `low`, `medium`, `high`, `xhigh`).
 - **Читаемые названия провайдеров:** префиксы 9Router преобразуются в понятные названия (`ag/` → `(Antigravity)`, `ds/` → `(DeepSeek)`, `oc/` → `(OpenCode)`, `gh/` → `(GitHub Copilot)`, `or/` → `(OpenRouter)` и др.).
 - **Фильтрация служебных моделей:** автоматически исключаются эмбеддинги, ASR, TTS, rerank, guard и переводчики.
+- **Интерактивный установщик для Windows (`.exe`):** спрашивает название провайдера, endpoint (`baseURL`) и API-ключ, проверяет доступность `/models` и сам настраивает плагин и `opencode.json`.
+- **Устойчивый парсинг конфига:** поддержка `opencode.json` и `opencode.jsonc` (включая файлы с UTF-8 BOM, комментариями и trailing commas).
 - **Кэширование:** список моделей и результаты проверки сохраняются во внутреннем хранилище OpenCode (`ctx.storage`), поэтому модели доступны сразу при старте.
 - **Slash-команды в чате:**
   - `/9router-sync` — принудительно обновить список моделей из 9Router.
@@ -57,13 +59,13 @@ curl -fsSL "https://raw.githubusercontent.com/ZLoBNbIY/OpenCode-Plugin/main/9rou
 
 ---
 
-### 2. Настройте провайдер в `opencode.json`
+#### 2. Настройте провайдер в `opencode.json`
 
 Откройте конфигурацию OpenCode:
-- **Windows:** `%USERPROFILE%\.config\opencode\opencode.json`
-- **macOS / Linux:** `~/.config/opencode/opencode.json`
+- **Windows:** `%USERPROFILE%\.config\opencode\opencode.json` (или `opencode.jsonc`)
+- **macOS / Linux:** `~/.config/opencode/opencode.json` (или `opencode.jsonc`)
 
-Добавьте (или оставьте) только базовую конфигурацию провайдера `VPS` **без ручного блока `models`**:
+Добавьте (или оставьте) только базовую конфигурацию провайдера (например, `VPS`) **без ручного блока `models`**:
 
 ```json
 {
@@ -74,21 +76,36 @@ curl -fsSL "https://raw.githubusercontent.com/ZLoBNbIY/OpenCode-Plugin/main/9rou
       "name": "VPS",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
-        "baseURL": "https://<ваш-домен-или-ip>/<путь-к-9router>/v1"
+        "baseURL": "https://<ваш-домен-или-ip>/<путь-к-9router>/v1",
+        "apiKey": "<ваш-api-ключ>"
       }
     }
   }
 }
 ```
 
-> **Примечание:** если в вашем `opencode.json` провайдер называется иначе (не `VPS`), откройте `9router-sync.js` и измените значение константы `PROVIDER_ID` в 5-й строке на имя вашего провайдера.
+> **Примечание:**
+> - Поле `"apiKey"` в `settings` необязательно, если вы предпочитаете добавлять ключ через команду `/connect` в OpenCode.
+> - Если ваш провайдер называется иначе (не `VPS`), откройте `9router-sync.js` и измените значение константы `PROVIDER_ID` в 5-й строке на имя вашего провайдера.
 
 ---
 
-### 3. Подключите API-ключ и запустите OpenCode
+#### 3. Подключите API-ключ и запустите OpenCode
 
 1. Запустите OpenCode (или перезагрузите окно приложения, если оно уже открыто).
-2. Если API-ключ ещё не сохранён на новом ПК, выполните `/connect`, выберите провайдер `VPS` и вставьте ваш ключ от 9Router.
+2. Если API-ключ не указан в `settings.apiKey`, выполните `/connect`, выберите ваш провайдер и вставьте ключ от 9Router.
 3. Плагин автоматически загрузит модели, проверит их и добавит в список `/models`.
 
 При первом запуске фоновая проверка всех моделей может занять 10–30 секунд, после чего результаты кэшируются на 6 часов.
+
+---
+
+## Сборка `.exe` установщика из исходников
+
+Установщик автоматически собирается в GitHub Actions при каждом пуше в `main` (и при создании тегов `v*`). Для локальной сборки потребуется **Go 1.23+**:
+
+```bash
+cp 9router-sync.js installer/9router-sync.js
+cd installer
+GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../dist/OpenCode-9Router-Setup.exe .
+```
