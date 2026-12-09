@@ -164,6 +164,71 @@ function buildModelInfo(item) {
   return model;
 }
 
+function parseJsonc(raw) {
+  const withoutBom = raw.replace(/^\uFEFF/, "");
+  let stripped = "";
+  let inString = false;
+  let escaped = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < withoutBom.length; i++) {
+    const ch = withoutBom[i];
+    const next = withoutBom[i + 1];
+
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+        stripped += ch;
+      }
+      continue;
+    }
+
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+
+    if (inString) {
+      stripped += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      stripped += ch;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+
+    stripped += ch;
+  }
+
+  const sanitized = stripped.replace(/,\s*([}\]])/g, "$1");
+  return JSON.parse(sanitized);
+}
+
 async function resolveProviderConfig(ctx) {
   try {
     if (typeof ctx.config?.get === "function") {
@@ -175,23 +240,31 @@ async function resolveProviderConfig(ctx) {
       }
     }
   } catch {
-    // fall back to reading opencode.json directly
+    // fall back to reading opencode.json / opencode.jsonc directly
   }
 
   try {
     const fs = await import("node:fs/promises");
     const path = await import("node:path");
     const os = await import("node:os");
-    const configPath = path.join(os.homedir(), ".config", "opencode", "opencode.json");
-    const raw = await fs.readFile(configPath, "utf8");
-    const sanitized = raw.replace(/,\s*([}\]])/g, "$1");
-    const cfg = JSON.parse(sanitized);
-    const providerCfg = cfg?.providers?.[PROVIDER_ID];
-    if (providerCfg && typeof providerCfg === "object") {
-      return providerCfg;
+    const configDir = path.join(os.homedir(), ".config", "opencode");
+    for (const filename of ["opencode.json", "opencode.jsonc"]) {
+      const configPath = path.join(configDir, filename);
+      try {
+        const raw = await fs.readFile(configPath, "utf8");
+        const cfg = parseJsonc(raw);
+        const providerCfg = cfg?.providers?.[PROVIDER_ID];
+        if (providerCfg && typeof providerCfg === "object") {
+          return providerCfg;
+        }
+      } catch (err) {
+        if (err?.code !== "ENOENT") {
+          console.warn(`[9router-sync] failed to read ${filename}:`, err);
+        }
+      }
     }
   } catch (err) {
-    console.warn("[9router-sync] failed to read opencode.json:", err);
+    console.warn("[9router-sync] failed to resolve provider config:", err);
   }
   return null;
 }
