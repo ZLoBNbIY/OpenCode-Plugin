@@ -49,15 +49,48 @@ const PROVIDER_PREFIX_NAMES = {
   az: "Azure",
   br: "Bedrock",
   vx: "Vertex",
+  xai: "xAI",
+  tg: "Together",
+  together: "Together",
+  fw: "Fireworks",
+  fireworks: "Fireworks",
+  cb: "Cerebras",
+  cerebras: "Cerebras",
+  mi: "Mistral",
+  mistral: "Mistral",
+  zai: "Z.AI",
+  hc: "Hyperbolic",
+  pp: "Perplexity",
+  dp: "DeepInfra",
+  co: "Cohere",
+  ol: "Ollama",
+  lm: "LM Studio",
+  hf: "HuggingFace",
+  rk: "Requesty",
 };
 
 const WORD_OVERRIDES = {
   deepseek: "DeepSeek",
   opencode: "OpenCode",
   openai: "OpenAI",
+  openrouter: "OpenRouter",
+  codestral: "Codestral",
+  devstral: "Devstral",
+  mixtral: "Mixtral",
+  mistral: "Mistral",
+  minimax: "MiniMax",
+  nemotron: "Nemotron",
+  qwen: "Qwen",
+  qwq: "QwQ",
+  llama: "Llama",
+  kimi: "Kimi",
+  grok: "Grok",
   gpt: "GPT",
   oss: "OSS",
   vl: "VL",
+  r1: "R1",
+  k2: "K2",
+  m2: "M2",
   exp: "Exp",
   pro: "Pro",
   flash: "Flash",
@@ -65,11 +98,16 @@ const WORD_OVERRIDES = {
   nano: "Nano",
   max: "Max",
   ultra: "Ultra",
+  turbo: "Turbo",
+  lite: "Lite",
   thinking: "Thinking",
+  reasoning: "Reasoning",
   free: "Free",
+  exacto: "Exacto",
   ai: "AI",
   hy4: "HY4",
   glm: "GLM",
+  swe: "SWE",
   it: "IT",
   fp8: "FP8",
   fp16: "FP16",
@@ -81,10 +119,23 @@ const WORD_OVERRIDES = {
 };
 
 function formatModelSlug(slug) {
-  const leaf = slug.includes("/") ? slug.slice(slug.lastIndexOf("/") + 1) : slug;
-  return leaf
-    .split("-")
-    .filter(Boolean)
+  let leaf = slug.includes("/") ? slug.slice(slug.lastIndexOf("/") + 1) : slug;
+  // Extract colon tags like ":free", ":thinking", ":exacto"
+  let colonTag = "";
+  const colonIdx = leaf.indexOf(":");
+  if (colonIdx > 0) {
+    colonTag = leaf.slice(colonIdx + 1).trim();
+    leaf = leaf.slice(0, colonIdx);
+  }
+  // Strip trailing YYYYMMDD date stamps (e.g. -20250514) or -001/-002 suffixes
+  leaf = leaf.replace(/-20\d{6}$/, "").replace(/-\d{3}$/, "");
+
+  const parts = leaf.split(/[-_]+/).filter(Boolean);
+  if (colonTag) {
+    parts.push(...colonTag.split(/[-_:]+/).filter(Boolean));
+  }
+
+  return parts
     .map((part) => {
       const lower = part.toLowerCase();
       if (WORD_OVERRIDES[lower]) return WORD_OVERRIDES[lower];
