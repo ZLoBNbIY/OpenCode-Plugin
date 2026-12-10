@@ -170,6 +170,36 @@ func testEndpoint(baseURL, apiKey string) (int, error) {
 	return 0, nil
 }
 
+func testDashboardLogin(baseURL, apiKey, password string) error {
+	rootURL := strings.TrimRight(baseURL, "/")
+	rootURL = strings.TrimSuffix(rootURL, "/v1beta")
+	rootURL = strings.TrimSuffix(rootURL, "/v1")
+
+	payload, _ := json.Marshal(map[string]string{"password": password})
+	client := &http.Client{Timeout: 10 * time.Second}
+	req, err := http.NewRequest(http.MethodPost, rootURL+"/api/auth/login", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
 func main() {
 	fmt.Println("====================================================")
 	fmt.Println("   OpenCode 9Router Auto-Sync Plugin — Установщик   ")
@@ -215,7 +245,10 @@ func main() {
 	// 3. API Key
 	apiKey := prompt("3. API-ключ (Enter — пропустить и ввести позже через /connect)", "")
 
-	// 4. Connection check
+	// 4. Dashboard password (optional, for model quotas)
+	dashboardPassword := prompt("4. Пароль от дашборда 9Router для квот (Enter — пропустить)", "")
+
+	// 5. Connection check
 	fmt.Printf("\nПроверка подключения к %s/models...\n", baseURL)
 	count, err := testEndpoint(baseURL, apiKey)
 	if err != nil {
@@ -227,6 +260,14 @@ func main() {
 		}
 	} else {
 		fmt.Printf("[OK] Подключение успешно! Найдено моделей: %d\n", count)
+	}
+
+	if dashboardPassword != "" {
+		if loginErr := testDashboardLogin(baseURL, apiKey, dashboardPassword); loginErr != nil {
+			fmt.Printf("[!] Не удалось проверить вход в дашборд 9Router (квоты): %v\n", loginErr)
+		} else {
+			fmt.Println("[OK] Авторизация в дашборде 9Router успешна — квоты будут отображаться!")
+		}
 	}
 
 	// 5. Resolve OpenCode config directory
@@ -310,6 +351,9 @@ func main() {
 	if apiKey != "" {
 		settings["apiKey"] = apiKey
 	}
+	if dashboardPassword != "" {
+		settings["dashboardPassword"] = dashboardPassword
+	}
 	providerCfg["settings"] = settings
 
 	providers[providerID] = providerCfg
@@ -338,6 +382,11 @@ func main() {
 		fmt.Println("API-ключ:  сохранён в opencode.json")
 	} else {
 		fmt.Println("API-ключ:  не указан (используйте /connect в OpenCode)")
+	}
+	if dashboardPassword != "" {
+		fmt.Println("Квоты:     включены (dashboardPassword сохранён в opencode.json)")
+	} else {
+		fmt.Println("Квоты:     не настроены (при желании задайте OPENCODE_9ROUTER_PASSWORD)")
 	}
 	fmt.Println("\nПерезапустите OpenCode, чтобы плагин загрузил и проверил модели.")
 	waitExit()
