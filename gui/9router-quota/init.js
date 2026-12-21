@@ -263,7 +263,10 @@ module.exports = plugin.defineWindow((ctx) => {
     if (event.entered) {
       inside.add(target);
       hoverVersion++;
-      setVisible(true);
+      if (!visible) {
+        setVisible(true);
+        task.spawn(() => state.refresh(false));
+      }
       return;
     }
     if (!inside.delete(target) || inside.size || pinned) return;
@@ -297,8 +300,13 @@ module.exports = plugin.defineWindow((ctx) => {
     },
   });
 
+  let refreshQueued = false;
   state.refresh = async (force) => {
-    if (state.loading || state.disposed) return;
+    if (state.disposed) return;
+    if (state.loading) {
+      if (force) refreshQueued = true;
+      return;
+    }
     state.loading = true;
     if (force) panel.Refresh();
     try {
@@ -321,6 +329,10 @@ module.exports = plugin.defineWindow((ctx) => {
       if (!state.disposed) {
         changed.Fire();
         if (visible) panel.Refresh();
+        if (refreshQueued) {
+          refreshQueued = false;
+          await state.refresh(true);
+        }
       }
     }
   };

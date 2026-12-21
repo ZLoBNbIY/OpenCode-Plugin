@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {
+import plugin, {
   computeQuotaPercent, formatCreditBadge, formatDisplayName, formatQuotaNumber,
   formatResetCountdown, getQuotaWindowLabel, mergeCookieHeaders,
 } from "../9router-sync.js";
@@ -39,3 +39,42 @@ assert.equal(mergeCookieHeaders("r9_gate=abc", "auth_token=xyz"), "r9_gate=abc; 
 assert.equal(mergeCookieHeaders("a=1; b=2", "b=3"), "a=1; b=3");
 assert.equal(mergeCookieHeaders("", undefined), "");
 console.log("Model names and quota helpers passed");
+
+// Exercise startup and timer callbacks without waiting or contacting a real server.
+const timers = new Map();
+const snapshots = [];
+const original = { fetch, setInterval, clearInterval };
+let reads = 0;
+let dispose;
+try {
+  globalThis.setInterval = (fn, ms) => { timers.set(fn, ms); return fn; };
+  globalThis.clearInterval = fn => timers.delete(fn);
+  globalThis.fetch = async (url, options) => {
+    if (url.endsWith("/models")) return Response.json({ data: [] });
+    if (url.endsWith("/login")) return Response.json({}, { headers: { "Set-Cookie": "session=test" } });
+    if (url.includes("/providers/client")) return Response.json({ connections: [{ id: "a", provider: "kiro" }] });
+    assert.ok(url.endsWith("/usage/a"));
+    assert.equal(options.headers["Cache-Control"], "no-cache");
+    return Response.json({ quotas: { credit: { used: ++reads, total: 50 } } });
+  };
+  const transform = () => ({ dispose() {} });
+  dispose = await plugin.setup({
+    integration: { connection: { active: async () => null, resolve: async () => null } },
+    config: { get: () => ({ providers: { VPS: { settings: { baseURL: "https://example.org/v1", dashboardPassword: "test" } } } }) },
+    provider: { transform }, command: { transform }, event: { subscribe: () => [] },
+    storage: {
+      get: async key => key.startsWith("quota") ? { updatedAt: Date.now() } : undefined,
+      set: async (_, data) => { if (data.byProvider) snapshots.push(data.byProvider.kiro[0].quotas[0].used); },
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(snapshots, [1]);
+  for (const [fn, ms] of timers) if (ms === 300_000) fn();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(snapshots, [1, 2]);
+} finally {
+  if (dispose) await dispose();
+  Object.assign(globalThis, original);
+}
+assert.equal(timers.size, 0);
+console.log("Startup, five-minute refresh and timer cleanup passed");

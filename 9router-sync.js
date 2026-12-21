@@ -8,7 +8,7 @@ const STORAGE_VALIDATION_KEY = `validation:v2:${PROVIDER_ID}`;
 const STORAGE_QUOTA_KEY = `quota:${PROVIDER_ID}`;
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 const VALIDATION_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
-const QUOTA_REFRESH_MS = 3 * 60 * 1000; // 3 minutes
+const QUOTA_REFRESH_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 10_000;
 const PROBE_TIMEOUT_MS = 20_000;
 const PROBE_CONCURRENCY = 4;
@@ -365,7 +365,7 @@ async function fetchQuotasFrom9Router(baseURL, apiKey, password, sessionState, s
       await login9Router(baseURL, apiKey, password, sessionState, signal);
     }
     const buildHeaders = () => {
-      const headers = { Accept: "application/json", Cookie: sessionState.cookie };
+      const headers = { Accept: "application/json", Cookie: sessionState.cookie, "Cache-Control": "no-cache" };
       if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
       return headers;
     };
@@ -890,7 +890,7 @@ export default {
     let lastFingerprint = "";
     let syncing = false;
     let validating = false;
-    let fetchingQuotas = false;
+    let quotaRequest = null;
 
     function getActiveModels() {
       const valid = discoveredModels.filter((m) => validationMap[m.id]?.ok !== false);
@@ -1029,8 +1029,15 @@ export default {
       }
     }
 
-    async function refreshQuotas({ force = false } = {}) {
-      if (fetchingQuotas || controller.signal.aborted) return { ok: false, skipped: true };
+    function refreshQuotas() {
+      if (!quotaRequest) {
+        quotaRequest = loadQuotas().finally(() => { quotaRequest = null; });
+      }
+      return quotaRequest;
+    }
+
+    async function loadQuotas() {
+      if (controller.signal.aborted) return { ok: false, skipped: true };
       const providerCfg = latestProviderCfg || (await resolveProviderConfig(ctx));
       if (providerCfg) latestProviderCfg = providerCfg;
       const baseURL = latestProviderCfg?.settings?.baseURL;
@@ -1046,15 +1053,6 @@ export default {
           error: lastQuotaError,
         };
       }
-      if (
-        !force &&
-        quotaState?.updatedAt &&
-        Date.now() - quotaState.updatedAt < QUOTA_REFRESH_MS
-      ) {
-        return { ok: true, cached: true, quotaState };
-      }
-
-      fetchingQuotas = true;
       try {
         const apiKey = await resolveApiKey(ctx, latestProviderCfg);
         const nextQuota = await fetchQuotasFrom9Router(
@@ -1076,8 +1074,6 @@ export default {
         lastQuotaMissingPassword = false;
         console.warn(`[9router-sync] quota refresh failed: ${message}`);
         return { ok: false, error: message };
-      } finally {
-        fetchingQuotas = false;
       }
     }
 
@@ -1116,7 +1112,7 @@ export default {
         if (validate || forceValidate) {
           void validateModels({ force: forceValidate });
         }
-        if (reason !== "interval") void refreshQuotas({ force: reason === "manual" });
+        if (reason !== "interval" && reason !== "startup") void refreshQuotas();
 
         return { ok: true, count: activeModels.length, totalRaw: models.length };
       } catch (err) {
@@ -1157,7 +1153,7 @@ export default {
           name: "9router-quota",
           description: `Show remaining provider quotas from 9Router for ${PROVIDER_ID}`,
           execute: async ({ sessionID }) => {
-            const res = await refreshQuotas({ force: true });
+            const res = await refreshQuotas();
             if (!res.ok) {
               await ctx.session.synthetic({
                 sessionID,
@@ -1228,7 +1224,7 @@ export default {
           const quotaRpcRegistration = await ctx.rpc.register(quotaRpc, {
             state: async () => buildQuotaRpcPayload(true),
             refresh: async () => {
-              const res = await refreshQuotas({ force: true });
+              const res = await refreshQuotas();
               return buildQuotaRpcPayload(Boolean(res.ok), lastQuotaError);
             },
           });
@@ -1244,7 +1240,8 @@ export default {
     }
 
     void sync("startup", { validate: true });
-    const quotaTimer = setInterval(() => void refreshQuotas({ force: true }), QUOTA_REFRESH_MS);
+    void refreshQuotas();
+    const quotaTimer = setInterval(() => void refreshQuotas(), QUOTA_REFRESH_MS);
 
     const timer = setInterval(() => {
       void sync("interval", { validate: true });
