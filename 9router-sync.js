@@ -162,20 +162,6 @@ function formatDisplayName(id, rawName) {
   return `${formatModelSlug(slug)} (${providerLabel})`;
 }
 
-const PREFIX_TO_9ROUTER_PROVIDER = {
-  ag: "antigravity",
-  cx: "codex",
-  cc: "claude",
-  gh: "github",
-  gc: "gemini-cli",
-  kr: "kiro",
-  qw: "qwen",
-  if: "iflow",
-  km: "kimi",
-  cu: "cursor",
-  ds: "deepseek",
-};
-
 function getRootApiUrl(baseURL) {
   return baseURL.replace(/\/+$/, "").replace(/\/v1(?:beta)?$/i, "");
 }
@@ -461,67 +447,6 @@ async function fetchQuotasFrom9Router(baseURL, apiKey, password, sessionState, s
     accounts.sort((a, b) => a.label.localeCompare(b.label));
   }
   return { updatedAt: Date.now(), byProvider, failures };
-}
-
-function getQuotaBadgeForModel(modelId, quotaState) {
-  const byProvider = quotaState?.byProvider;
-  if (!byProvider || typeof byProvider !== "object") return null;
-
-  const slash = modelId.indexOf("/");
-  if (slash <= 0) return null;
-  const prefix = modelId.slice(0, slash).toLowerCase();
-  const slug = modelId.slice(slash + 1).toLowerCase();
-  const providerKey = PREFIX_TO_9ROUTER_PROVIDER[prefix];
-  if (!providerKey) return null;
-
-  const accounts = byProvider[providerKey];
-  if (!Array.isArray(accounts) || accounts.length === 0) return null;
-
-  // One summary per quota window (5h, Weekly, ...) so separate limits are never merged.
-  const byLabel = new Map();
-
-  for (const acc of accounts) {
-    if (!Array.isArray(acc.quotas)) continue;
-    for (const q of acc.quotas) {
-      if (!q?.key) continue;
-      const key = q.key.toLowerCase();
-      const shared = Object.hasOwn(QUOTA_WINDOW_LABELS, key) && key !== "spark";
-      if (!shared && !q.isCreditBalance && !slug.includes(key)) continue;
-      const label = q.label || getQuotaWindowLabel(q.key);
-      const creditBadge = q.isCreditBalance && q.creditBadge ? q.creditBadge : null;
-      const pct = typeof q.pct === "number" ? q.pct : null;
-      if (creditBadge === null && pct === null) continue;
-      const entry = byLabel.get(label) || { values: [], balances: new Set(), unlimited: false };
-      if (q.unlimited) entry.unlimited = true;
-      else if (creditBadge) entry.balances.add(creditBadge);
-      else entry.values.push(pct);
-      byLabel.set(label, entry);
-    }
-  }
-
-  const parts = [];
-  for (const [label, entry] of byLabel) {
-    const values = [...entry.balances];
-    if (entry.values.length) {
-      const min = Math.min(...entry.values);
-      const max = Math.max(...entry.values);
-      values.push(min === max ? `${min}%` : `${min}–${max}%`);
-    }
-    if (entry.unlimited) values.push("∞");
-    parts.push(`${label} ${values.join("/")}`);
-  }
-  if (parts.length === 0) return null;
-  return parts.slice(0, 4).join(" · ");
-}
-
-function formatNameWithQuota(modelId, quotaState) {
-  const base = formatDisplayName(modelId);
-  const badge = getQuotaBadgeForModel(modelId, quotaState);
-  if (!badge) return base;
-  if (base.endsWith(")")) {
-    return `${base.slice(0, -1)} · ${badge})`;
-  }
-  return `${base} (${badge})`;
 }
 
 function isNonChatUtilityModel(id) {
@@ -971,7 +896,7 @@ export default {
       const valid = discoveredModels.filter((m) => validationMap[m.id]?.ok !== false);
       return groupEffortVariants(valid).map((m) => ({
         ...m,
-        name: formatNameWithQuota(m.id, quotaState),
+        name: formatDisplayName(m.id),
       }));
     }
 
@@ -1144,11 +1069,6 @@ export default {
         lastQuotaMissingPassword = false;
         await ctx.storage.set(STORAGE_QUOTA_KEY, nextQuota).catch(() => {});
 
-        const fingerprint = computeFingerprint(getActiveModels());
-        if (fingerprint !== lastFingerprint) {
-          lastFingerprint = fingerprint;
-          await ctx.provider.reload();
-        }
         return { ok: true, quotaState: nextQuota };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -1357,10 +1277,9 @@ export default {
 export {
   computeQuotaPercent,
   formatCreditBadge,
-  formatNameWithQuota,
+  formatDisplayName,
   formatQuotaNumber,
   formatResetCountdown,
-  getQuotaBadgeForModel,
   getQuotaWindowLabel,
   mergeCookieHeaders,
 };

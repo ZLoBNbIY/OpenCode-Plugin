@@ -60,8 +60,12 @@ await poll();
 assert.deepEqual(calls, [["ninerouter-quota", "refresh"], ["ninerouter-quota", "state"]]);
 const cards = overlay().children[0].children.slice(1, -1);
 assert.equal(cards.length, 2);
-const rows = Array.from(cards, card => Array.from(card.children.slice(1), row => {
-  const [label, bar, amounts] = row.children;
+const rows = Array.from(cards, card => Array.from(card.children[2].children, row => {
+  const [dot, label, meter] = row.children;
+  const [bar, stats] = meter.children;
+  const [amounts, , remaining] = stats.children;
+  assert.equal(remaining.props, `${bar.props.value}%`);
+  assert.equal(remaining.children.color, dot.props.fill);
   assert.equal(bar.kind, "progressBar");
   return [label.props, bar.props.value, amounts.props];
 }));

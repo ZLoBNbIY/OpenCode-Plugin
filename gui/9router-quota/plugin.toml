@@ -1,6 +1,6 @@
 id = "ninerouter-quota"
 name = "9Router Quota"
-version = "1.0.3"
+version = "1.1.0"
 contract = "1.22"
 description = "Shows 9Router quota windows (5h, Weekly, Credits) as a titlebar pill with a hover card of progress bars."
 entry = "init.js"

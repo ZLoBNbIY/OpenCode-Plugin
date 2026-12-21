@@ -10,8 +10,8 @@ const RPC_ID = "ninerouter-quota";
 const POLL_SECONDS = 30;
 
 const PROVIDER_NAMES = {
-  codex: "Codex",
-  kiro: "Kiro",
+  codex: "OpenAI Codex",
+  kiro: "Kiro AI",
   antigravity: "Antigravity",
   claude: "Claude",
   github: "GitHub Copilot",
@@ -94,9 +94,9 @@ function formatCountdown(resetAt, now) {
   const days = Math.floor(totalMinutes / 1440);
   const hours = Math.floor((totalMinutes % 1440) / 60);
   const minutes = totalMinutes % 60;
-  if (days > 0) return `${days}d ${hours}h ${minutes}m`;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  return `${minutes}m`;
+  if (days > 0) return `${days}д ${hours}ч ${minutes}м`;
+  if (hours > 0) return `${hours}ч ${minutes}м`;
+  return minutes ? `${minutes}м` : "< 1 мин";
 }
 
 function formatUpdated(updatedAt, now) {
@@ -113,7 +113,27 @@ function compact(items) {
   return items.filter((item) => item !== null && item !== undefined && item !== false);
 }
 
-function buildQuotaRow(q, now) {
+function providerIcon(key) {
+  const white = ui.hex("#ffffff");
+  if (key === "codex" || key === "kiro") {
+    const codex = key === "codex";
+    return ui.canvas({ w: 32, h: 32, viewBox: [32, 32], shapes: [
+      { kind: "rect", rect: [0, 0, 32, 32], radius: 8, fill: ui.hex(codex ? "#111318" : "#8047EC") },
+      ...(codex ? [
+        { kind: "path", d: "M8 10 L14 16 L8 22 M16 22 H24", stroke: white, strokeWidth: 2.4 },
+      ] : [
+        { kind: "path", d: "M7 25 V15 C7 2 25 2 25 15 V24 L21 22 L18 25 L15 22 L11 25 L9 23 Z", fill: white },
+        { kind: "rect", rect: [14, 12, 2, 5], radius: 1, fill: ui.hex("#392356") },
+        { kind: "rect", rect: [19, 12, 2, 5], radius: 1, fill: ui.hex("#392356") },
+      ]),
+    ] });
+  }
+  return ui.row({ w: 32, h: 32, radius: 8, center: true, fill: ui.hex("#375FAE") }, [
+    ui.text(providerName(key).slice(0, 1), { color: white, size: 16, weight: "bold" }),
+  ]);
+}
+
+function buildQuotaRow(q, now, labelWidth) {
   const pct = quotaPercent(q);
   const label = windowLabel(q);
   const tone = quotaTone(q, pct);
@@ -124,22 +144,20 @@ function buildQuotaRow(q, now) {
   const creditBadge = q && q.isCreditBalance && q.creditBadge ? String(q.creditBadge) : null;
   const pctText = creditBadge || (q && q.unlimited ? "∞" : pct === null ? "–" : `${pct}%`);
   const countdown = formatCountdown(q && q.resetAt, now);
-  return ui.row({ key: `quota:${(q && q.key) || label}`, align: "center", gap: 6 }, [
-    ui.text(label, { w: 68, size: 12, color: "text-weak", noWrap: true, truncate: true }),
-    ui.progressBar({ value, max: 100, tone, height: 6, grow: 1, label: `${label} remaining` }),
-    ui.text(amounts, { size: 12, tabular: true, noWrap: true }),
-    ui.text(pctText, {
-      minW: 40,
-      size: 12,
-      tabular: true,
-      weight: "semibold",
-      noWrap: true,
-    }),
-    ui.text(countdown === "now" ? "сброс ожидается" : countdown ? `через ${countdown}` : "", {
-      w: 110,
-      size: 11,
-      color: "text-weak",
-      noWrap: true,
+  const color = tone === "neutral" ? "text-weak" : `status-${tone}`;
+  return ui.row({ key: `quota:${q.key || label}`, w: "full", align: "center", gap: 9 }, [
+    ui.box({ w: 8, h: 8, radius: 4, fill: color }),
+    ui.text(label, { w: labelWidth, size: 12, weight: "medium", truncate: true, help: label }),
+    ui.col({ grow: 1, gap: 3, align: "stretch" }, [
+      ui.progressBar({ value, max: 100, tone, height: 3, w: "full", label: `${label}: ${pctText}` }),
+      ui.row({ w: "full", align: "center" }, [
+        ui.text(amounts, { size: 11, tabular: true, color: "text-weak" }),
+        ui.spacer(),
+        ui.text(pctText, { size: 11, tabular: true, weight: "semibold", color }),
+      ]),
+    ]),
+    ui.text(countdown === "now" ? "ожидается" : countdown ? `через ${countdown}` : "—", {
+      w: 104, size: 11, tabular: true, noWrap: true, textAlign: "end",
     }),
   ]);
 }
@@ -147,29 +165,25 @@ function buildQuotaRow(q, now) {
 function buildAccountCard(providerKey, account, index, now) {
   const quotas = Array.isArray(account && account.quotas) ? account.quotas : [];
   const header = compact([
-    ui.text(providerName(providerKey), { size: 12, weight: "semibold" }),
-    account && account.plan ? ui.badge({ text: String(account.plan), variant: "subtle" }) : null,
-    ui.spacer(),
-    account && account.label
-      ? ui.text(String(account.label), {
-          size: 11,
-          color: "text-weak",
-          maxW: 285,
-          truncate: true,
-          noWrap: true,
-        })
-      : null,
+    providerIcon(providerKey),
+    ui.col({ grow: 1, shrink: true, gap: 1 }, [
+      ui.text(providerName(providerKey), { size: 13, weight: "semibold" }),
+      ui.text(String(account.label || ""), { size: 11, color: "text-weak", truncate: true, noWrap: true }),
+    ]),
+    account.plan ? ui.badge({ text: String(account.plan).toUpperCase(), variant: "subtle" }) : null,
   ]);
-  const rows = quotas.map((q) => buildQuotaRow(q, now));
+  const labelWidth = quotas.some(q => windowLabel(q).length > 9) ? 136 : 64;
+  const rows = quotas.map(q => buildQuotaRow(q, now, labelWidth));
   return ui.col(
     {
       key: `account:${providerKey}:${(account && account.connectionId) || index}`,
+      w: "full", align: "stretch",
       fill: "surface-1",
-      radius: 8,
-      pad: 10,
-      gap: 6,
+      radius: 12,
+      border: "border-weak",
     },
-    [ui.row({ align: "center", gap: 6 }, header)].concat(rows),
+    [ui.row({ align: "center", gap: 10, px: 12, py: 9 }, header),
+      ui.divider({ color: "border-weak" }), ui.col({ gap: 8, px: 12, py: 10 }, rows)],
   );
 }
 
@@ -180,7 +194,7 @@ function buildQuotaCard(view, state, onHover, close) {
     data && data.byProvider && typeof data.byProvider === "object" ? data.byProvider : {};
   const children = [];
 
-  const header = [ui.text("9Router · Остаток квот", { size: 12, weight: "semibold" })];
+  const header = [ui.text("Квоты 9Router", { size: 14, weight: "semibold" })];
   const updatedText = formatUpdated(data && data.updatedAt, now);
   if (updatedText) {
     header.push(ui.spacer());
@@ -220,7 +234,7 @@ function buildQuotaCard(view, state, onHover, close) {
       onPress: view.Handler(() => state.refresh(true)) }),
     ui.button({ text: "Закрыть", size: "small", onPress: view.Handler(close) }),
   ]));
-  return ui.col({ key: "quota-card", pad: 8, gap: 8, maxH: 520, scrollY: true,
+  return ui.col({ key: "quota-card", w: "full", align: "stretch", pad: 12, gap: 10, maxH: 570, scrollY: true,
     onHover: view.Handler(onHover) }, children);
 }
 
@@ -277,8 +291,8 @@ module.exports = plugin.defineWindow((ctx) => {
   const panel = ctx.AddSlot({ id: "quota-details", at: "window.overlay",
     render: (view, props) => {
       if (!visible) return null;
-      return ui.box({ pin: { top: 44, right: 12 }, w: Math.min(490, (props.width || 514) - 24),
-        fill: "bg-base", radius: 10, border: "border-weak", clip: true,
+      return ui.box({ pin: { top: 44, right: 12 }, w: Math.min(536, (props.width || 560) - 24),
+        fill: "bg-base", radius: 16, border: "border-weak", clip: true,
       }, [buildQuotaCard(view, state, event => hover("card", event), close)]);
     },
   });
