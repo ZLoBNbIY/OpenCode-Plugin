@@ -41,13 +41,25 @@ jobs:
           echo "Next tag: $next_tag"
           echo "tag=$next_tag" >> "$GITHUB_OUTPUT"
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Test quotas and desktop interactions
+        run: |
+          node tests/quota-selftest.mjs
+          node tests/gui-selftest.mjs
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version: "1.23"
 
-      - name: Embed latest 9router-sync.js into installer
-        run: cp 9router-sync.js installer/9router-sync.js
+      - name: Embed server and desktop plugins
+        run: |
+          cp 9router-sync.js installer/9router-sync.js
+          mkdir -p installer/gui
+          cp gui/9router-quota/{init.js,plugin.toml} installer/gui/
 
       - name: Build Windows installer (.exe)
         working-directory: installer

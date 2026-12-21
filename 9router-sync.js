@@ -12,6 +12,9 @@ const QUOTA_REFRESH_MS = 3 * 60 * 1000; // 3 minutes
 const FETCH_TIMEOUT_MS = 10_000;
 const PROBE_TIMEOUT_MS = 20_000;
 const PROBE_CONCURRENCY = 4;
+const QUOTA_RPC_ID = "ninerouter-quota";
+const QUOTA_RPC_INPUT_SCHEMA = { type: "object", additionalProperties: false };
+const QUOTA_RPC_OUTPUT_SCHEMA = { type: "object", additionalProperties: true };
 
 function extractRawModels(payload) {
   if (Array.isArray(payload)) return payload;
@@ -177,6 +180,14 @@ function getRootApiUrl(baseURL) {
   return baseURL.replace(/\/+$/, "").replace(/\/v1(?:beta)?$/i, "");
 }
 
+function getOriginUrl(url) {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return url.replace(/\/+$/, "");
+  }
+}
+
 function getDashboardPassword(providerCfg) {
   const fromEnv = process.env.OPENCODE_9ROUTER_PASSWORD?.trim();
   if (fromEnv) return fromEnv;
@@ -210,17 +221,53 @@ async function fetch9RouterWithTimeout(url, options, timeoutMs, signal) {
   }
 }
 
-async function login9RouterDashboard(rootURL, apiKey, password, signal) {
+function mergeCookieHeaders(...cookieHeaders) {
+  const pairs = new Map();
+  for (const header of cookieHeaders) {
+    for (const part of String(header || "").split(";")) {
+      const trimmed = part.trim();
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) continue;
+      pairs.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim());
+    }
+  }
+  return Array.from(pairs, ([name, value]) => `${name}=${value}`).join("; ");
+}
+
+// Prefix deployments (e.g. https://host/r9-xxxx/v1) redirect the dashboard root to the
+// origin and hand out a gate cookie there. The JSON API only answers on the origin, and
+// both the gate cookie and the session cookie must be sent with every request.
+async function harvestGateCookie(rootURL, apiKey, signal) {
+  const headers = { Accept: "text/html,application/xhtml+xml" };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const res = await fetch9RouterWithTimeout(
+    `${rootURL}/`,
+    { method: "GET", headers, redirect: "manual" },
+    FETCH_TIMEOUT_MS,
+    signal,
+  );
+  try {
+    await res.body?.cancel?.();
+  } catch {
+    // Draining the body is best-effort only.
+  }
+  return extractCookieHeader(res).split("; ").find(pair => pair.startsWith("r9_gate=")) || "";
+}
+
+async function login9RouterDashboard(rootURL, apiKey, password, signal, extraCookie = "") {
   const headers = {
     "Content-Type": "application/json",
     Accept: "application/json",
   };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const requestCookie = mergeCookieHeaders(extraCookie);
+  if (requestCookie) headers.Cookie = requestCookie;
 
   const res = await fetch9RouterWithTimeout(
     `${rootURL}/api/auth/login`,
     {
       method: "POST",
+      redirect: "manual",
       headers,
       body: JSON.stringify({ password }),
     },
@@ -228,13 +275,33 @@ async function login9RouterDashboard(rootURL, apiKey, password, signal) {
     signal,
   );
   if (!res.ok) {
-    throw new Error(`Dashboard login failed: HTTP ${res.status}`);
+    throw Object.assign(new Error(`Dashboard login failed: HTTP ${res.status}`), { status: res.status });
   }
-  const cookie = extractCookieHeader(res);
-  if (!cookie) {
+  const sessionCookie = extractCookieHeader(res);
+  if (!sessionCookie) {
     throw new Error("Dashboard login succeeded but no session cookie was returned");
   }
-  return cookie;
+  return mergeCookieHeaders(extraCookie, sessionCookie);
+}
+
+async function login9Router(baseURL, apiKey, password, sessionState, signal) {
+  const rootURL = getRootApiUrl(baseURL);
+  const originURL = getOriginUrl(rootURL);
+  const hasPathPrefix = originURL !== rootURL;
+
+  if (!hasPathPrefix || sessionState.apiBase !== originURL) {
+    try {
+      sessionState.cookie = await login9RouterDashboard(rootURL, apiKey, password, signal);
+      sessionState.apiBase = rootURL;
+      return;
+    } catch (err) {
+      if (!hasPathPrefix || err.status !== 404) throw err;
+    }
+  }
+  const gate = await harvestGateCookie(rootURL, apiKey, signal);
+  if (!gate) throw new Error("Dashboard login failed: HTTP 404, missing r9_gate cookie");
+  sessionState.cookie = await login9RouterDashboard(originURL, apiKey, password, signal, gate);
+  sessionState.apiBase = originURL;
 }
 
 function computeQuotaPercent(q) {
@@ -259,28 +326,75 @@ function formatCreditBadge(q) {
   return `${symbol}${remaining.toFixed(2)}`.trim();
 }
 
+const QUOTA_WINDOW_LABELS = {
+  session: "5h",
+  "5h": "5h",
+  weekly: "Weekly",
+  week: "Weekly",
+  daily: "Daily",
+  day: "Daily",
+  monthly: "Monthly",
+  month: "Monthly",
+  credit: "Credits",
+  credits: "Credits",
+  spark: "Spark",
+};
+
+function getQuotaWindowLabel(key) {
+  const raw = String(key ?? "").trim();
+  if (!raw) return "Quota";
+  const mapped = QUOTA_WINDOW_LABELS[raw.toLowerCase()];
+  if (mapped) return mapped;
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
+function formatQuotaNumber(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  if (Number.isInteger(value)) return String(value);
+  return String(Number(value.toFixed(2)));
+}
+
+function formatResetCountdown(resetAt, now = Date.now()) {
+  if (resetAt === null || resetAt === undefined || resetAt === "") return null;
+  const ts = typeof resetAt === "number" ? resetAt : Date.parse(String(resetAt));
+  if (!Number.isFinite(ts)) return null;
+  const diffMs = ts - now;
+  if (diffMs <= 0) return "now";
+  const totalMinutes = Math.floor(diffMs / 60000);
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  if (days > 0) return `${days}d ${hours}h ${minutes}m`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  return `${minutes}m`;
+}
+
 async function fetchQuotasFrom9Router(baseURL, apiKey, password, sessionState, signal) {
-  const rootURL = getRootApiUrl(baseURL);
+  if (sessionState.baseURL !== baseURL) {
+    Object.assign(sessionState, { baseURL, apiBase: "", cookie: "" });
+  }
 
   const callApi = async (path) => {
-    if (!sessionState.cookie) {
-      sessionState.cookie = await login9RouterDashboard(rootURL, apiKey, password, signal);
+    if (!sessionState.cookie || !sessionState.apiBase) {
+      await login9Router(baseURL, apiKey, password, sessionState, signal);
     }
-    const headers = { Accept: "application/json", Cookie: sessionState.cookie };
-    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const buildHeaders = () => {
+      const headers = { Accept: "application/json", Cookie: sessionState.cookie };
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      return headers;
+    };
 
     let res = await fetch9RouterWithTimeout(
-      `${rootURL}${path}`,
-      { method: "GET", headers },
+      `${sessionState.apiBase}${path}`,
+      { method: "GET", headers: buildHeaders() },
       FETCH_TIMEOUT_MS,
       signal,
     );
     if (res.status === 401) {
-      sessionState.cookie = await login9RouterDashboard(rootURL, apiKey, password, signal);
-      headers.Cookie = sessionState.cookie;
+      await login9Router(baseURL, apiKey, password, sessionState, signal);
       res = await fetch9RouterWithTimeout(
-        `${rootURL}${path}`,
-        { method: "GET", headers },
+        `${sessionState.apiBase}${path}`,
+        { method: "GET", headers: buildHeaders() },
         FETCH_TIMEOUT_MS,
         signal,
       );
@@ -294,7 +408,8 @@ async function fetchQuotasFrom9Router(baseURL, apiKey, password, sessionState, s
   const providersData = await callApi("/api/providers/client?pageSize=200&accountStatus=active");
   const connections = Array.isArray(providersData?.connections) ? providersData.connections : [];
 
-  const byProvider = {};
+  const byProvider = Object.create(null);
+  let failures = 0;
   await runPool(
     connections,
     3,
@@ -304,15 +419,28 @@ async function fetchQuotasFrom9Router(baseURL, apiKey, password, sessionState, s
         const usage = await callApi(`/api/usage/${encodeURIComponent(conn.id)}`);
         if (!usage?.quotas || typeof usage.quotas !== "object") return;
         const entries = Object.entries(usage.quotas)
-          .map(([key, val]) => ({
-            key,
-            pct: computeQuotaPercent(val),
-            creditBadge: formatCreditBadge(val),
-            isCreditBalance: Boolean(val?.isCreditBalance),
-            unlimited: Boolean(val?.unlimited),
-            resetAt: val?.resetAt || null,
-          }))
-          .filter((e) => (e.isCreditBalance ? e.creditBadge !== null : e.pct !== null));
+          .map(([key, raw]) => {
+            const val = raw && typeof raw === "object" ? raw : {};
+            const isCreditBalance = Boolean(val.isCreditBalance);
+            return {
+              key,
+              label: getQuotaWindowLabel(key),
+              pct: computeQuotaPercent(val),
+              used: typeof val.used === "number" && Number.isFinite(val.used) ? val.used : null,
+              total: typeof val.total === "number" && Number.isFinite(val.total) ? val.total : null,
+              remaining:
+                typeof val.remaining === "number" && Number.isFinite(val.remaining)
+                  ? val.remaining
+                  : null,
+              creditBadge: formatCreditBadge(val),
+              isCreditBalance,
+              unlimited: Boolean(val.unlimited),
+              resetAt: val.resetAt || null,
+            };
+          })
+          .filter((e) =>
+            e.isCreditBalance ? e.creditBadge !== null || e.pct !== null : e.pct !== null,
+          );
         if (entries.length === 0) return;
         if (!byProvider[conn.provider]) byProvider[conn.provider] = [];
         byProvider[conn.provider].push({
@@ -322,13 +450,17 @@ async function fetchQuotasFrom9Router(baseURL, apiKey, password, sessionState, s
           quotas: entries,
         });
       } catch {
-        // Ignore individual connection quota failures
+        failures++;
       }
     },
     signal,
   );
 
-  return { updatedAt: Date.now(), byProvider };
+  if (failures && !Object.keys(byProvider).length) throw new Error("Quota data unavailable");
+  for (const accounts of Object.values(byProvider)) {
+    accounts.sort((a, b) => a.label.localeCompare(b.label));
+  }
+  return { updatedAt: Date.now(), byProvider, failures };
 }
 
 function getQuotaBadgeForModel(modelId, quotaState) {
@@ -345,49 +477,41 @@ function getQuotaBadgeForModel(modelId, quotaState) {
   const accounts = byProvider[providerKey];
   if (!Array.isArray(accounts) || accounts.length === 0) return null;
 
-  const slugTokens = slug.split(/[-_/]+/).filter((t) => t.length >= 3);
-  let bestUnlimited = false;
-  let bestMatchedPct = null;
-  let bestFallbackPct = null;
-  let creditBadge = null;
+  // One summary per quota window (5h, Weekly, ...) so separate limits are never merged.
+  const byLabel = new Map();
 
   for (const acc of accounts) {
     if (!Array.isArray(acc.quotas)) continue;
-    let accMatched = null;
-    let accFallback = null;
-
     for (const q of acc.quotas) {
-      if (q.isCreditBalance && q.creditBadge) {
-        if (!creditBadge) creditBadge = q.creditBadge;
-        continue;
-      }
-      const qKey = String(q.key || "").toLowerCase();
-      const isDirectMatch =
-        qKey === slug ||
-        slug.includes(qKey) ||
-        qKey.includes(slug) ||
-        slugTokens.some((tok) => qKey.includes(tok));
-
-      if (isDirectMatch) {
-        if (q.unlimited) bestUnlimited = true;
-        accMatched = accMatched === null ? q.pct : Math.min(accMatched, q.pct);
-      } else {
-        if (q.unlimited) bestUnlimited = true;
-        accFallback = accFallback === null ? q.pct : Math.min(accFallback, q.pct);
-      }
-    }
-
-    if (accMatched !== null) {
-      bestMatchedPct = bestMatchedPct === null ? accMatched : Math.max(bestMatchedPct, accMatched);
-    } else if (accFallback !== null) {
-      bestFallbackPct = bestFallbackPct === null ? accFallback : Math.max(bestFallbackPct, accFallback);
+      if (!q?.key) continue;
+      const key = q.key.toLowerCase();
+      const shared = Object.hasOwn(QUOTA_WINDOW_LABELS, key) && key !== "spark";
+      if (!shared && !q.isCreditBalance && !slug.includes(key)) continue;
+      const label = q.label || getQuotaWindowLabel(q.key);
+      const creditBadge = q.isCreditBalance && q.creditBadge ? q.creditBadge : null;
+      const pct = typeof q.pct === "number" ? q.pct : null;
+      if (creditBadge === null && pct === null) continue;
+      const entry = byLabel.get(label) || { values: [], balances: new Set(), unlimited: false };
+      if (q.unlimited) entry.unlimited = true;
+      else if (creditBadge) entry.balances.add(creditBadge);
+      else entry.values.push(pct);
+      byLabel.set(label, entry);
     }
   }
 
-  if (bestUnlimited && bestMatchedPct === 100) return "∞";
-  const pct = bestMatchedPct !== null ? bestMatchedPct : bestFallbackPct;
-  if (pct !== null) return `${pct}%`;
-  return creditBadge;
+  const parts = [];
+  for (const [label, entry] of byLabel) {
+    const values = [...entry.balances];
+    if (entry.values.length) {
+      const min = Math.min(...entry.values);
+      const max = Math.max(...entry.values);
+      values.push(min === max ? `${min}%` : `${min}–${max}%`);
+    }
+    if (entry.unlimited) values.push("∞");
+    parts.push(`${label} ${values.join("/")}`);
+  }
+  if (parts.length === 0) return null;
+  return parts.slice(0, 4).join(" · ");
 }
 
 function formatNameWithQuota(modelId, quotaState) {
@@ -835,7 +959,9 @@ export default {
     let discoveredModels = [];
     let validationMap = {};
     let quotaState = null;
-    const dashboardSession = { cookie: "" };
+    const dashboardSession = {};
+    let lastQuotaError = null;
+    let lastQuotaMissingPassword = false;
     let lastFingerprint = "";
     let syncing = false;
     let validating = false;
@@ -985,12 +1111,14 @@ export default {
       const baseURL = latestProviderCfg?.settings?.baseURL;
       const password = getDashboardPassword(latestProviderCfg);
       if (!baseURL || !password) {
+        lastQuotaMissingPassword = !password;
+        lastQuotaError = !password
+          ? "OPENCODE_9ROUTER_PASSWORD is not set (or providers.VPS.settings.dashboardPassword)"
+          : `Provider ${PROVIDER_ID} has no baseURL`;
         return {
           ok: false,
           missingPassword: !password,
-          error: !password
-            ? "OPENCODE_9ROUTER_PASSWORD is not set (or providers.VPS.settings.dashboardPassword)"
-            : `Provider ${PROVIDER_ID} has no baseURL`,
+          error: lastQuotaError,
         };
       }
       if (
@@ -1012,6 +1140,8 @@ export default {
           controller.signal,
         );
         quotaState = nextQuota;
+        lastQuotaError = nextQuota.failures ? `Не удалось получить квоты: ${nextQuota.failures} подключений` : null;
+        lastQuotaMissingPassword = false;
         await ctx.storage.set(STORAGE_QUOTA_KEY, nextQuota).catch(() => {});
 
         const fingerprint = computeFingerprint(getActiveModels());
@@ -1022,6 +1152,8 @@ export default {
         return { ok: true, quotaState: nextQuota };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
+        lastQuotaError = message;
+        lastQuotaMissingPassword = false;
         console.warn(`[9router-sync] quota refresh failed: ${message}`);
         return { ok: false, error: message };
       } finally {
@@ -1064,7 +1196,7 @@ export default {
         if (validate || forceValidate) {
           void validateModels({ force: forceValidate });
         }
-        void refreshQuotas({ force: reason === "manual" });
+        if (reason !== "interval") void refreshQuotas({ force: reason === "manual" });
 
         return { ok: true, count: activeModels.length, totalRaw: models.length };
       } catch (err) {
@@ -1113,17 +1245,30 @@ export default {
               });
               return;
             }
+            const formatQuotaItem = (q) => {
+              const label = q.label || getQuotaWindowLabel(q.key);
+              const parts = [];
+              if (q.isCreditBalance && q.creditBadge) {
+                parts.push(`**${label}**: ${q.creditBadge} left`);
+              } else if (q.unlimited) {
+                parts.push(`**${label}**: ∞`);
+              } else {
+                parts.push(`**${label}**: ${q.pct}% left`);
+              }
+              const used = formatQuotaNumber(q.used);
+              const total = formatQuotaNumber(q.total);
+              if (used !== null && total !== null) {
+                parts.push(`(${used} / ${total})`);
+              }
+              const countdown = formatResetCountdown(q.resetAt);
+              if (countdown) parts.push(`resets in ${countdown}`);
+              return parts.join(" ");
+            };
             const byProvider = res.quotaState?.byProvider || {};
             const lines = [];
             for (const [prov, accounts] of Object.entries(byProvider)) {
               for (const acc of accounts) {
-                const items = acc.quotas
-                  .map((q) =>
-                    `${q.key}: ${
-                      q.creditBadge ? q.creditBadge : q.unlimited ? "∞" : `${q.pct}%`
-                    }`,
-                  )
-                  .join(", ");
+                const items = acc.quotas.map(formatQuotaItem).join("; ");
                 lines.push(`- **${prov}** (${acc.label}): ${items}`);
               }
             }
@@ -1137,7 +1282,49 @@ export default {
       }),
     );
 
+    try {
+      if (ctx.rpc && typeof ctx.rpc.register === "function") {
+        const rpcModule = await import("@opencode/plugin/rpc");
+        const Rpc = rpcModule?.Rpc || rpcModule?.default || rpcModule;
+        if (Rpc && typeof Rpc.define === "function") {
+          const quotaRpc = Rpc.define({
+            id: QUOTA_RPC_ID,
+            methods: {
+              state: { input: QUOTA_RPC_INPUT_SCHEMA, output: QUOTA_RPC_OUTPUT_SCHEMA },
+              refresh: { input: QUOTA_RPC_INPUT_SCHEMA, output: QUOTA_RPC_OUTPUT_SCHEMA },
+            },
+            events: {},
+          });
+          const buildQuotaRpcPayload = (ok, error = lastQuotaError) => ({
+            ok: Boolean(ok),
+            updatedAt: typeof quotaState?.updatedAt === "number" ? quotaState.updatedAt : null,
+            byProvider:
+              quotaState?.byProvider && typeof quotaState.byProvider === "object"
+                ? quotaState.byProvider
+                : {},
+            error: error ?? null,
+            missingPassword: Boolean(lastQuotaMissingPassword),
+          });
+          const quotaRpcRegistration = await ctx.rpc.register(quotaRpc, {
+            state: async () => buildQuotaRpcPayload(true),
+            refresh: async () => {
+              const res = await refreshQuotas({ force: true });
+              return buildQuotaRpcPayload(Boolean(res.ok), lastQuotaError);
+            },
+          });
+          if (quotaRpcRegistration && typeof quotaRpcRegistration.dispose === "function") {
+            registrations.push(quotaRpcRegistration);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn(
+        `[9router-sync] quota RPC registration failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
     void sync("startup", { validate: true });
+    const quotaTimer = setInterval(() => void refreshQuotas({ force: true }), QUOTA_REFRESH_MS);
 
     const timer = setInterval(() => {
       void sync("interval", { validate: true });
@@ -1159,9 +1346,21 @@ export default {
     return async () => {
       controller.abort();
       clearInterval(timer);
+      clearInterval(quotaTimer);
       for (const registration of registrations) {
         await registration.dispose();
       }
     };
   },
+};
+
+export {
+  computeQuotaPercent,
+  formatCreditBadge,
+  formatNameWithQuota,
+  formatQuotaNumber,
+  formatResetCountdown,
+  getQuotaBadgeForModel,
+  getQuotaWindowLabel,
+  mergeCookieHeaders,
 };

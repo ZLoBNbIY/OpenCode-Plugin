@@ -28,7 +28,7 @@
 | **Health-check моделей** | Отправляет короткий тестовый запрос и скрывает нерабочие/удалённые у апстрима модели (`404`, `410` и т.п.), не отключая модели при временных лимитах (`429`, `503`, таймауты). |
 | **Группировка Effort** | Объединяет суффиксы `-none`, `-low`, `-medium`, `-high`, `-xhigh`, `-max` в одну модель с переключаемым уровнем усилия. |
 | **Читаемые имена** | Преобразует префиксы 9Router: `ag/` → `(Antigravity)`, `ds/` → `(DeepSeek)`, `oc/` → `(OpenCode)`, `gh/` → `(GitHub Copilot)`, `or/` → `(OpenRouter)` и др. |
-| **Квоты и баланс** | Автоматически подтягивает остаток квот (`%` / `∞`) и кредитный баланс (например, `¥50.03`) прямо в названия моделей: `Gemini 4 Carbon (Antigravity · 93%)`. |
+| **Квоты и баланс** | В списке моделей показывает остаток отдельно по периодам (`5h 98–99% · Weekly 80–87%`), а в OpenCode Desktop — графики по каждому аккаунту. |
 | **Фильтрация мусора** | Автоматически исключает эмбеддинги, ASR, TTS, rerank, guard и переводчики. |
 | **Устойчивый парсинг** | Поддерживает `opencode.json` и `opencode.jsonc` (включая **UTF-8 BOM**, комментарии `//`, `/* */` и trailing commas). |
 | **Кэширование** | Сохраняет модели и результаты проверок в `ctx.storage` — модели доступны мгновенно при запуске. |
@@ -65,7 +65,8 @@
    - **Endpoint (`baseURL`)** *(например, `https://example.com/v1` — если `/v1` не указан, установщик предложит добавить его сам)*
    - **API-ключ** *(можно сохранить сразу или пропустить и ввести позже через `/connect`)*
    - **Пароль от дашборда 9Router** *(опционально — для автоматического отображения квот и балансов рядом с моделями)*
-3. Установщик проверит соединение с `<baseURL>/models` (и вход в дашборд, если указан пароль), установит `9router-sync.js` с выбранным именем провайдера и аккуратно обновит `%USERPROFILE%\.config\opencode\opencode.json`.
+3. Установщик проверит соединение, установит `9router-sync.js` и расширение **9Router Quota**, затем обновит конфигурацию OpenCode.
+4. Для графиков квот укажите пароль дашборда на шаге 2 или задайте `OPENCODE_9ROUTER_PASSWORD`. В OpenCode Desktop подтвердите разрешение `server-rpc` для **9Router Quota** и наведите курсор на **9Router** в верхней панели.
 
 ---
 
@@ -80,12 +81,22 @@
 ```powershell
 New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.config\opencode\plugins" | Out-Null
 Invoke-WebRequest -Uri "https://raw.githubusercontent.com/ZLoBNbIY/OpenCode-Plugin/main/9router-sync.js" -OutFile "$env:USERPROFILE\.config\opencode\plugins\9router-sync.js"
+$gui = "$env:USERPROFILE\.config\opencode\plugins\ninerouter-quota"
+New-Item -ItemType Directory -Force -Path $gui | Out-Null
+foreach ($file in 'init.js', 'plugin.toml') {
+  Invoke-WebRequest -Uri "https://raw.githubusercontent.com/ZLoBNbIY/OpenCode-Plugin/main/gui/9router-quota/$file" -OutFile "$gui\$file"
+}
 ```
 
 **macOS / Linux:**
 ```bash
 mkdir -p ~/.config/opencode/plugins
 curl -fsSL "https://raw.githubusercontent.com/ZLoBNbIY/OpenCode-Plugin/main/9router-sync.js" -o ~/.config/opencode/plugins/9router-sync.js
+gui="$HOME/.config/opencode/plugins/ninerouter-quota"
+mkdir -p "$gui"
+for file in init.js plugin.toml; do
+  curl -fsSL "https://raw.githubusercontent.com/ZLoBNbIY/OpenCode-Plugin/main/gui/9router-quota/$file" -o "$gui/$file"
+done
 ```
 
 #### 2. Настройте провайдер в `opencode.json`
@@ -127,7 +138,11 @@ curl -fsSL "https://raw.githubusercontent.com/ZLoBNbIY/OpenCode-Plugin/main/9rou
 
 ## Отображение квот и балансов (опционально)
 
-Плагин может показывать остаток квоты или баланса прямо рядом с названием каждой модели (обновляется автоматически каждые **3 минуты**).
+В OpenCode Desktop (контракт GUI **1.22**) наведите курсор на **9Router** в верхней панели. Для каждого аккаунта показаны тариф, использованный объём / лимит, полоса и процент **остатка**, время до сброса. Для Codex `5h` означает пятичасовой лимит, `Weekly` — недельный. Щелчок по кнопке закрепляет карточку и запрашивает свежие данные. Чтобы закрыть карточку, нажмите **Закрыть** или ещё раз нажмите **9Router**. Автоматическое обновление — каждые **3 минуты**.
+
+В списке моделей диапазон `5h 98–99% · Weekly 80–87%` показывает минимум и максимум по аккаунтам для каждого периода. Точные значения по аккаунтам также доступны через `/9router-quota` без графического расширения.
+
+Установщик включает графическое расширение. При ручной установке скопируйте папку `gui/9router-quota` из репозитория в `~/.config/opencode/plugins/ninerouter-quota/` так, чтобы `plugin.toml` и `init.js` лежали непосредственно в ней. В **Settings → Extensions → Plugins** включите **9Router Quota** и подтвердите разрешение `server-rpc`. Расширение получает данные от `9router-sync.js`; вводить в него пароль не требуется. В карточках видны адреса аккаунтов, учитывайте это при демонстрации экрана.
 
 1. **Укажите пароль от дашборда 9Router** одним из способов:
    - Через переменную окружения **`OPENCODE_9ROUTER_PASSWORD`** *(рекомендуется)*:
@@ -153,6 +168,8 @@ curl -fsSL "https://raw.githubusercontent.com/ZLoBNbIY/OpenCode-Plugin/main/9rou
 
 ```bash
 cp 9router-sync.js installer/9router-sync.js
+mkdir -p installer/gui
+cp gui/9router-quota/{init.js,plugin.toml} installer/gui/
 cd installer
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../dist/OpenCode-9Router-Setup.exe .
 ```

@@ -18,6 +18,12 @@ import (
 //go:embed 9router-sync.js
 var embeddedPlugin string
 
+//go:embed gui/init.js
+var guiScript []byte
+
+//go:embed gui/plugin.toml
+var guiManifest []byte
+
 var reader = bufio.NewReader(os.Stdin)
 
 func prompt(label string, defaultVal string) string {
@@ -176,7 +182,9 @@ func testDashboardLogin(baseURL, apiKey, password string) error {
 	rootURL = strings.TrimSuffix(rootURL, "/v1")
 
 	payload, _ := json.Marshal(map[string]string{"password": password})
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
 	req, err := http.NewRequest(http.MethodPost, rootURL+"/api/auth/login", bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -190,6 +198,40 @@ func testDashboardLogin(baseURL, apiKey, password string) error {
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
+	}
+	if resp.StatusCode == http.StatusNotFound && req.URL.Path != "/api/auth/login" {
+		resp.Body.Close()
+		gateReq, err := http.NewRequest(http.MethodGet, rootURL+"/", nil)
+		if err != nil {
+			return err
+		}
+		if apiKey != "" {
+			gateReq.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		gate, err := client.Do(gateReq)
+		if err != nil {
+			return err
+		}
+		gate.Body.Close()
+		var cookie *http.Cookie
+		for _, c := range gate.Cookies() {
+			if c.Name == "r9_gate" {
+				cookie = c
+			}
+		}
+		if cookie == nil {
+			return fmt.Errorf("HTTP 404: missing r9_gate cookie")
+		}
+		req.URL.Path, req.URL.RawPath = "/api/auth/login", ""
+		req.Body, err = req.GetBody()
+		if err != nil {
+			return err
+		}
+		req.AddCookie(cookie)
+		resp, err = client.Do(req)
+		if err != nil {
+			return err
+		}
 	}
 	defer resp.Body.Close()
 
@@ -299,6 +341,20 @@ func main() {
 		return
 	}
 	fmt.Printf("[OK] Плагин установлен: %s\n", pluginPath)
+	guiDir := filepath.Join(pluginsDir, "ninerouter-quota")
+	if err := os.MkdirAll(guiDir, 0o755); err != nil {
+		fmt.Println("[Ошибка]", err)
+		waitExit()
+		return
+	}
+	for name, data := range map[string][]byte{"init.js": guiScript, "plugin.toml": guiManifest} {
+		if err := os.WriteFile(filepath.Join(guiDir, name), data, 0o644); err != nil {
+			fmt.Println("[Ошибка]", err)
+			waitExit()
+			return
+		}
+	}
+	fmt.Println("[OK] В OpenCode Desktop разрешите плагину 9Router Quotas доступ server-rpc.")
 
 	// 7. Read or initialize opencode.json
 	jsonPath := filepath.Join(configDir, "opencode.json")
