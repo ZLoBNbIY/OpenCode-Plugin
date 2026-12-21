@@ -32,7 +32,11 @@ func prompt(label string, defaultVal string) string {
 	} else {
 		fmt.Printf("%s: ", label)
 	}
-	line, _ := reader.ReadString('\n')
+	line, err := reader.ReadString('\n')
+	if err != nil && line == "" {
+		fmt.Println("Ввод завершён. Установка отменена.")
+		os.Exit(1)
+	}
 	line = strings.TrimSpace(line)
 	if line == "" {
 		return defaultVal
@@ -46,7 +50,10 @@ func promptYesNo(label string, defaultYes bool) bool {
 		hint = "[Y/n]"
 	}
 	fmt.Printf("%s %s: ", label, hint)
-	line, _ := reader.ReadString('\n')
+	line, err := reader.ReadString('\n')
+	if err != nil && line == "" {
+		return false
+	}
 	line = strings.ToLower(strings.TrimSpace(line))
 	if line == "" {
 		return defaultYes
@@ -122,12 +129,16 @@ func stripJSONC(raw []byte) []byte {
 			continue
 		}
 
+		if ch == '}' || ch == ']' {
+			trimmed := bytes.TrimRight(out.Bytes(), " \r\n\t")
+			if len(trimmed) > 0 && trimmed[len(trimmed)-1] == ',' {
+				out.Truncate(len(trimmed) - 1)
+			}
+		}
 		out.WriteByte(ch)
 	}
 
-	// Remove trailing commas before } or ]
-	reTrailingComma := regexp.MustCompile(`,\s*([}\]])`)
-	return reTrailingComma.ReplaceAll(out.Bytes(), []byte("$1"))
+	return out.Bytes()
 }
 
 func testEndpoint(baseURL, apiKey string) (int, error) {
@@ -248,10 +259,94 @@ func main() {
 	fmt.Println("====================================================")
 	fmt.Println()
 
+	home, err := os.UserHomeDir()
+	if err != nil {
+		fmt.Println(err)
+		waitExit()
+		return
+	}
+	root := os.Getenv("XDG_CONFIG_HOME")
+	if root == "" {
+		root = filepath.Join(home, ".config")
+	}
+	install(filepath.Join(root, "opencode"))
+	waitExit()
+}
+
+var providerLine = regexp.MustCompile(`(?m)^[ \t]*const\s+PROVIDER_ID\s*=\s*("(?:\\.|[^"\\])*")`)
+
+func install(configDir string) {
+	pluginsDir := filepath.Join(configDir, "plugins")
+	old, err := os.ReadFile(filepath.Join(pluginsDir, "9router-sync.js"))
+	var installedID string
+	if err == nil {
+		match := providerLine.FindSubmatch(bytes.TrimPrefix(old, []byte("\xef\xbb\xbf")))
+		if match == nil || json.Unmarshal(match[1], &installedID) != nil || installedID == "" {
+			fmt.Println("[Ошибка] Не удалось определить PROVIDER_ID установленного плагина. Файлы не изменены.")
+			return
+		}
+	} else if !os.IsNotExist(err) {
+		fmt.Println("[Ошибка]", err)
+		return
+	}
+
+	jsonPath := filepath.Join(configDir, "opencode.json")
+	cfg := map[string]any{}
+	found := false
+	for _, path := range []string{jsonPath, jsonPath + "c"} {
+		raw, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			fmt.Println("[Ошибка]", err)
+			return
+		}
+		var parsed map[string]any
+		if json.Unmarshal(stripJSONC(raw), &parsed) != nil || parsed == nil {
+			fmt.Println("[Ошибка] Проверьте конфигурацию:", path)
+			return
+		}
+		if !found {
+			cfg, jsonPath, found = parsed, path, true
+		}
+		if installedID == "" {
+			break
+		}
+		providers, _ := parsed["providers"].(map[string]any)
+		provider, _ := providers[installedID].(map[string]any)
+		settings, _ := provider["settings"].(map[string]any)
+		url, _ := settings["baseURL"].(string)
+		if provider != nil {
+			cfg, jsonPath = parsed, path
+		}
+		if strings.TrimSpace(url) == "" {
+			continue
+		}
+		fmt.Printf("Найден 9Router для провайдера %q. Конфигурация: %s\n", installedID, path)
+		if !promptYesNo("Обновить 9Router Sync и 9Router Quota с сохранением всех настроек?", true) {
+			fmt.Println("Обновление отменено.")
+			return
+		}
+		if err := writePlugins(pluginsDir, installedID); err != nil {
+			fmt.Println("[Ошибка]", err)
+			return
+		}
+		fmt.Println("[OK] Оба компонента обновлены. Настройки и данные подключения сохранены.")
+		fmt.Println("Для графиков разрешите 9Router Quota доступ server-rpc в OpenCode Desktop.")
+		return
+	}
+	if installedID != "" {
+		if !promptYesNo("Плагин найден, но нет настроек подключения. Запустить мастер настройки?", false) {
+			return
+		}
+	} else {
+		installedID = "VPS"
+	}
 	// 1. Provider ID
 	var providerID string
 	for {
-		providerID = prompt("1. Название провайдера в OpenCode", "VPS")
+		providerID = prompt("1. Название провайдера в OpenCode", installedID)
 		if providerID == "" {
 			fmt.Println("   [!] Название провайдера не может быть пустым.")
 			continue
@@ -297,7 +392,6 @@ func main() {
 		fmt.Printf("[!] Не удалось проверить подключение: %v\n", err)
 		if !promptYesNo("Продолжить установку с этими параметрами?", true) {
 			fmt.Println("Установка отменена.")
-			waitExit()
 			return
 		}
 	} else {
@@ -309,75 +403,6 @@ func main() {
 			fmt.Printf("[!] Не удалось проверить вход в дашборд 9Router (квоты): %v\n", loginErr)
 		} else {
 			fmt.Println("[OK] Авторизация в дашборде 9Router успешна — квоты будут отображаться!")
-		}
-	}
-
-	// 5. Resolve OpenCode config directory
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		fmt.Printf("[Ошибка] Не удалось определить домашнюю папку: %v\n", err)
-		waitExit()
-		return
-	}
-
-	configDir := filepath.Join(homeDir, ".config", "opencode")
-	pluginsDir := filepath.Join(configDir, "plugins")
-	if err := os.MkdirAll(pluginsDir, 0o755); err != nil {
-		fmt.Printf("[Ошибка] Не удалось создать папку плагинов %s: %v\n", pluginsDir, err)
-		waitExit()
-		return
-	}
-
-	// 6. Write 9router-sync.js with chosen PROVIDER_ID
-	reProvider := regexp.MustCompile(`const PROVIDER_ID = "[^"]*";`)
-	pluginContent := reProvider.ReplaceAllString(
-		embeddedPlugin,
-		fmt.Sprintf(`const PROVIDER_ID = %q;`, providerID),
-	)
-	pluginPath := filepath.Join(pluginsDir, "9router-sync.js")
-	if err := os.WriteFile(pluginPath, []byte(pluginContent), 0o644); err != nil {
-		fmt.Printf("[Ошибка] Не удалось записать плагин %s: %v\n", pluginPath, err)
-		waitExit()
-		return
-	}
-	fmt.Printf("[OK] Плагин установлен: %s\n", pluginPath)
-	guiDir := filepath.Join(pluginsDir, "ninerouter-quota")
-	if err := os.MkdirAll(guiDir, 0o755); err != nil {
-		fmt.Println("[Ошибка]", err)
-		waitExit()
-		return
-	}
-	for name, data := range map[string][]byte{"init.js": guiScript, "plugin.toml": guiManifest} {
-		if err := os.WriteFile(filepath.Join(guiDir, name), data, 0o644); err != nil {
-			fmt.Println("[Ошибка]", err)
-			waitExit()
-			return
-		}
-	}
-	fmt.Println("[OK] В OpenCode Desktop разрешите плагину 9Router Quotas доступ server-rpc.")
-
-	// 7. Read or initialize opencode.json
-	jsonPath := filepath.Join(configDir, "opencode.json")
-	jsoncPath := filepath.Join(configDir, "opencode.jsonc")
-
-	cfg := map[string]any{}
-	var sourcePath string
-	if _, statErr := os.Stat(jsonPath); statErr == nil {
-		sourcePath = jsonPath
-	} else if _, statErr := os.Stat(jsoncPath); statErr == nil {
-		sourcePath = jsoncPath
-	}
-
-	if sourcePath != "" {
-		raw, readErr := os.ReadFile(sourcePath)
-		if readErr == nil {
-			clean := stripJSONC(raw)
-			if jsonErr := json.Unmarshal(clean, &cfg); jsonErr != nil {
-				backupPath := sourcePath + ".bak"
-				_ = os.WriteFile(backupPath, raw, 0o644)
-				fmt.Printf("[!] Существующий конфиг повреждён, создана резервная копия: %s\n", backupPath)
-				cfg = map[string]any{}
-			}
 		}
 	}
 
@@ -396,8 +421,6 @@ func main() {
 	}
 	providerCfg["name"] = providerID
 	providerCfg["package"] = "@opencode/ai/providers/openai-compatible"
-	// Remove manual models so auto-sync manages them cleanly
-	delete(providerCfg, "models")
 
 	settings, _ := providerCfg["settings"].(map[string]any)
 	if settings == nil {
@@ -418,14 +441,16 @@ func main() {
 	outBytes, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		fmt.Printf("[Ошибка] Не удалось сериализовать opencode.json: %v\n", err)
-		waitExit()
 		return
 	}
 	outBytes = append(outBytes, '\n')
 
-	if err := os.WriteFile(jsonPath, outBytes, 0o644); err != nil {
+	if err := writePlugins(pluginsDir, providerID); err != nil {
+		fmt.Println("[Ошибка]", err)
+		return
+	}
+	if err := os.WriteFile(jsonPath, outBytes, 0o600); err != nil {
 		fmt.Printf("[Ошибка] Не удалось записать %s: %v\n", jsonPath, err)
-		waitExit()
 		return
 	}
 	fmt.Printf("[OK] Конфигурация обновлена: %s\n", jsonPath)
@@ -444,6 +469,31 @@ func main() {
 	} else {
 		fmt.Println("Квоты:     не настроены (при желании задайте OPENCODE_9ROUTER_PASSWORD)")
 	}
-	fmt.Println("\nПерезапустите OpenCode, чтобы плагин загрузил и проверил модели.")
-	waitExit()
+	fmt.Println("Для графиков разрешите 9Router Quota доступ server-rpc в OpenCode Desktop.")
+}
+
+func writePlugins(dir, id string) error {
+	gui := filepath.Join(dir, "ninerouter-quota")
+	if err := os.MkdirAll(gui, 0755); err != nil {
+		return err
+	}
+	encoded, _ := json.Marshal(id)
+	pos := providerLine.FindStringSubmatchIndex(embeddedPlugin)
+	if pos == nil {
+		return fmt.Errorf("В релизе отсутствует PROVIDER_ID")
+	}
+	js := embeddedPlugin[:pos[2]] + string(encoded) + embeddedPlugin[pos[3]:]
+	for _, file := range []struct {
+		path string
+		data []byte
+	}{
+		{filepath.Join(gui, "init.js"), guiScript},
+		{filepath.Join(gui, "plugin.toml"), guiManifest},
+		{filepath.Join(dir, "9router-sync.js"), []byte(js)},
+	} {
+		if err := os.WriteFile(file.path, file.data, 0644); err != nil {
+			return err
+		}
+	}
+	return nil
 }

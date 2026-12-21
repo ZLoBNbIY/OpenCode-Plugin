@@ -61,6 +61,10 @@ jobs:
           mkdir -p installer/gui
           cp gui/9router-quota/{init.js,plugin.toml} installer/gui/
 
+      - name: Test first install and upgrade
+        working-directory: installer
+        run: go test ./...
+
       - name: Build Windows installer (.exe)
         working-directory: installer
         env:

@@ -1,3 +1,4 @@
 dist/
 installer/9router-sync.js
+installer/gui/
 *.exe
